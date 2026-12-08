@@ -1,0 +1,14 @@
+GL: OpenGL ES 3.2 Mesa 25.0.7-2 llvmpipe (LLVM 19.1.7, 256 bits)
+PASS compile quad.vert
+PASS compile composite.frag
+PASS link composite.frag
+PASS compile display.frag
+PASS link display.frag
+PASS neutral adjustment preserves opaque source
+PASS normal blend with 50% opacity
+PASS premultiplied alpha preservation
+PASS Fabric inherits luminance variation from background
+PASS black and white filter
+PASS inverse color filter
+PASS zero filter intensity is neutral
+7 pixel smoke tests passed

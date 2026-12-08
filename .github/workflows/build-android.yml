@@ -1,4 +1,4 @@
-name: Build Nalaro Pics Android
+name: Build Android debug APK
 on:
   workflow_dispatch:
   push:
@@ -8,11 +8,8 @@ on:
       - '**.gradle'
       - 'gradle.properties'
       - 'tests/**'
-permissions:
-  contents: read
 jobs:
   build:
-    if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

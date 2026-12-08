@@ -1,0 +1,20 @@
+PASS 100 slider updates produce one undo command
+PASS cancel restores document and preserves redo
+PASS new edit invalidates redo
+PASS resize preserves layers and undo restores dimensions
+PASS duplicate stays non-destructive
+PASS locked layer cannot be modified or deleted
+PASS layer selection does not change image target
+PASS mask gesture is one transaction
+PASS new project resets history and identity
+PASS history count budget enforced
+PASS history byte budget enforced
+PASS layer coordinate conversion
+PASS real bundled LUT parsing
+PASS invalid LUT rejected
+PASS all legacy filter ids and text template ids present
+PASS history timeline and jump round trip
+PASS raster and automatic mask changes undo without modifying original asset
+PASS tap segmentation removes connected background but retains contrasting subject
+PASS logo segmentation retains contrasting center
+19 tests passed
