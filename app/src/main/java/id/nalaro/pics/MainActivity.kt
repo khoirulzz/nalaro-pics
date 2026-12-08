@@ -1,6 +1,12 @@
 package id.nalaro.pics
 
 import android.content.Intent
+import android.content.ContentValues
+import android.provider.MediaStore
+import android.os.Build
+import android.os.Environment
+import java.io.File
+import androidx.activity.result.PickVisualMediaRequest
 import android.graphics.Bitmap
 import android.graphics.Color as AColor
 import android.net.Uri
@@ -83,12 +89,21 @@ class MainActivity:ComponentActivity(){
     private var brushFeather by mutableFloatStateOf(.3f);private var compare by mutableStateOf(false)
     private var snapshots by mutableStateOf(emptyList<Pair<String,Document>>());private var pickColorTarget by mutableStateOf("");private var sampledColor by mutableStateOf<Int?>(null)
     private var rasterMode by mutableStateOf(RasterMode.PAINT);private var rasterColor by mutableIntStateOf(-1);private var rasterStrength by mutableFloatStateOf(1f);private var rasterSource:Point?=null;private var sourcePicking by mutableStateOf(false);private var tapCutout by mutableStateOf(false);private var tolerance by mutableFloatStateOf(.38f);private var rasterStroke:RasterStroke?=null
-    private var openAsBase=true;private var exportFormat="PNG";private var exportQuality=95;private var projectExport=false
+    private var openAsBase=true
+    private var pendingExport:File?=null
+    private var pendingExportName=""
+    private var pendingExportMime=""
+    private var pendingExportSize=""
+    private var exportStage by mutableStateOf("")
     private val saves=Channel<Document>(Channel.UNLIMITED)
-    private val pick=registerForActivityResult(ActivityResultContracts.OpenDocument()){u->if(u!=null)importImage(u,openAsBase)}
+    private val pick=registerForActivityResult(ActivityResultContracts.PickVisualMedia()){u->if(u!=null)importImage(u,openAsBase)}
     private val pickProject=registerForActivityResult(ActivityResultContracts.OpenDocument()){u->if(u!=null&&!busy){busy=true;lifecycleScope.launch{try{val d=withContext(Dispatchers.IO){contentResolver.openInputStream(u)?.use{store.loadBundle(it)}?:error("Cannot open project")};open(d)}catch(e:Exception){show(e.message?:"Import failed")}finally{busy=false}}}}
     private val pickLut=registerForActivityResult(ActivityResultContracts.OpenDocument()){u->if(u!=null&&!busy){val current=doc;val id=current.selected;busy=true;lifecycleScope.launch{try{val name=withContext(Dispatchers.IO){val n=newId()+".cube";val f=store.asset(current.id,n);try{contentResolver.openInputStream(u)?.use{input->f.outputStream().use{out->val buffer=ByteArray(8192);var total=0;while(true){val count=input.read(buffer);if(count<0)break;total+=count;require(total<=24*1024*1024);out.write(buffer,0,count)}}}?:error("Cannot read LUT");f.bufferedReader().use{Cube.parse(it.lineSequence())};n}catch(t:Throwable){f.delete();throw t}};if(doc.id==current.id){history.edit{it.editLayer(id){l->l.copy(lut="file:$name")}};publish();persist()}}catch(e:Exception){show(e.message?:"LUT import failed")}finally{busy=false}}}}
-    private val createFile=registerForActivityResult(ActivityResultContracts.StartActivityForResult()){r->val uri=r.data?.data;if(r.resultCode==RESULT_OK&&uri!=null)writeExport(uri)}
+    private val createFile=registerForActivityResult(ActivityResultContracts.StartActivityForResult()){r->
+        val uri=r.data?.data
+        if(r.resultCode==RESULT_OK&&uri!=null)writePreparedExport(uri)
+        else discardExport()
+    }
     override fun onCreate(savedInstanceState:Bundle?){super.onCreate(savedInstanceState);window.statusBarColor=0xff101216.toInt();window.navigationBarColor=0xff101216.toInt();store=ProjectStore(this);renderer=GpuRenderer(this,store){m->runOnUiThread{show(m)}}
         lifecycleScope.launch{for(d in saves){try{withContext(Dispatchers.IO){store.save(d)};if(doc.id==d.id&&doc==d)saved=true}catch(e:Exception){show("Autosave failed: ${e.message}");saved=false}}}
         lifecycleScope.launch{projects=withContext(Dispatchers.IO){store.list()}}
@@ -120,12 +135,102 @@ class MainActivity:ComponentActivity(){
     private fun importImage(uri:Uri,base:Boolean){if(busy)return;commitGesture();val start=if(base)Document(name="Untitled")else doc;busy=true;lifecycleScope.launch{try{val l=withContext(Dispatchers.IO){store.importImage(start,uri,base)};if(base){open(start.copy(name=l.name.substringBeforeLast('.').ifBlank{"Photo"},width=l.sourceWidth,height=l.sourceHeight).add(l))}else if(doc.id==start.id){history.edit{it.add(l)};publish();persist();chooseTool("Transform")}}catch(e:Throwable){show("Import: ${e.message}")}finally{busy=false}}}
     private fun bundled(path:String,base:Boolean){if(busy)return;commitGesture();val start=if(base)Document()else doc;busy=true;lifecycleScope.launch{try{val l=withContext(Dispatchers.IO){store.importBundled(start,path,base)};if(base)open(start.copy(name=l.name,width=l.sourceWidth,height=l.sourceHeight).add(l))else if(doc.id==start.id){history.edit{it.add(l)};publish();persist();chooseTool("Transform")}}catch(t:Throwable){show("Import: ${t.message}")}finally{busy=false}}}
     private fun segment(mode:String,tap:Point?=null){if(busy)return;commitGesture();val d=doc;val l=d.active()?.takeIf{!it.locked&&it.text==null}?:return;val t=tolerance;busy=true;lifecycleScope.launch{try{val asset=withContext(Dispatchers.Default){val b=store.decode(d.id,l,768);try{val w=b.width;val h=b.height;val pixels=IntArray(w*h);b.getPixels(pixels,0,w,0,0,w,h);val m=Bitmap.createBitmap(Segmentation.mask(pixels,w,h,mode,t,3,tap),w,h,Bitmap.Config.ARGB_8888);try{withContext(Dispatchers.IO){store.saveBitmap(d.id,m)}}finally{m.recycle()}}finally{b.recycle()}};if(doc.id==d.id){history.edit{it.editLayer(l.id){a->a.copy(maskAsset=asset,strokes=emptyList())}};publish();persist()}}catch(t:Throwable){show("Cutout failed: ${t.message}")}finally{busy=false}}}
-    private fun flatten(){if(busy||doc.layers.isEmpty())return;commitGesture();val d=doc;val view=gl?:return;busy=true;view.queueEvent{try{val b=renderer.export(d);runOnUiThread{lifecycleScope.launch{try{val asset=withContext(Dispatchers.IO){try{store.saveBitmap(d.id,b)}finally{b.recycle()}};if(doc.id==d.id){history.edit{it.copy(layers=emptyList(),selected=null).add(fittedLayer("Flattened",asset,d.width,d.height,d,true))};publish();persist()}}catch(t:Throwable){show("Flatten failed: ${t.message}")}finally{busy=false}}}}catch(t:Throwable){runOnUiThread{busy=false;show("Flatten failed: ${t.message}")}}finally{view.requestRender()}}}
+    private fun flatten(){if(busy||doc.layers.isEmpty())return;commitGesture();val d=doc;val view=gl?:return;busy=true;renderer.enqueueFrameTask{try{val b=renderer.export(d);runOnUiThread{lifecycleScope.launch{try{val asset=withContext(Dispatchers.IO){try{store.saveBitmap(d.id,b)}finally{b.recycle()}};if(doc.id==d.id){history.edit{it.copy(layers=emptyList(),selected=null).add(fittedLayer("Flattened",asset,d.width,d.height,d,true))};publish();persist()}}catch(t:Throwable){show("Flatten failed: ${t.message}")}finally{busy=false}}}}catch(t:Throwable){runOnUiThread{busy=false;show("Flatten failed: ${t.message}")}}finally{view.requestRender()}};view.requestRender()}
     private fun updateThumb(){val d=doc;val view=gl?:return;if(d.layers.isEmpty())return;view.queueEvent{runCatching{val b=renderer.thumbnail(d);try{store.saveThumbnail(d.id,b)}finally{b.recycle()}};view.requestRender()}}
-    private fun chooseImage(base:Boolean){openAsBase=base;pick.launch(arrayOf("image/*"))}
-    private fun askExport(format:String,quality:Int){commitGesture();exportFormat=format;exportQuality=quality;projectExport=format=="Project";val ext=when(format){"PNG"->"png";"JPEG"->"jpg";"WebP"->"webp";else->"pfproj"};val mime=when(format){"PNG"->"image/png";"JPEG"->"image/jpeg";"WebP"->"image/webp";else->"application/zip"};createFile.launch(Intent(Intent.ACTION_CREATE_DOCUMENT).apply{addCategory(Intent.CATEGORY_OPENABLE);type=mime;putExtra(Intent.EXTRA_TITLE,doc.name.replace(Regex("[^a-zA-Z0-9 _-]"),"_")+".$ext")})}
-    private fun writeExport(uri:Uri){val d=doc;busy=true;val format=exportFormat;val quality=exportQuality;if(projectExport){lifecycleScope.launch{try{withContext(Dispatchers.IO){contentResolver.openOutputStream(uri,"wt")?.use{store.bundle(d,it)}?:error("Cannot write project")};show("Editable project exported")}catch(e:Throwable){show("Export failed: ${e.message}")}finally{busy=false}};return}
-        val view=gl?:run{busy=false;show("Editor not ready");return};view.queueEvent{try{val bitmap=renderer.export(d);runOnUiThread{lifecycleScope.launch{try{withContext(Dispatchers.IO){try{val fmt=when(format){"JPEG"->Bitmap.CompressFormat.JPEG;"WebP"->if(android.os.Build.VERSION.SDK_INT>=30)Bitmap.CompressFormat.WEBP_LOSSY else Bitmap.CompressFormat.WEBP;else->Bitmap.CompressFormat.PNG};contentResolver.openOutputStream(uri,"wt")?.use{check(bitmap.compress(fmt,quality,it)){"Encoder failed"};it.flush()}?:error("Cannot write file")}finally{bitmap.recycle()}};show("Export complete · ${d.width} × ${d.height}")}catch(e:Throwable){show("Export failed: ${e.message}")}finally{busy=false}}}}catch(t:Throwable){runOnUiThread{busy=false;show("Export failed: ${t.message}")}}finally{view.requestRender()}}}
+    private fun chooseImage(base:Boolean){if(busy)return;openAsBase=base;pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))}
+    private fun discardExport(){
+        pendingExport?.delete();pendingExport=null;pendingExportName="";pendingExportMime="";pendingExportSize="";exportStage="";busy=false
+    }
+    private fun askExport(format:String,quality:Int,gallery:Boolean){
+        if(busy)return
+        commitGesture()
+        val d=doc;val project=format=="Project"
+        val ext=when(format){"PNG"->"png";"JPEG"->"jpg";"WebP"->"webp";else->"pfproj"}
+        val mime=when(format){"PNG"->"image/png";"JPEG"->"image/jpeg";"WebP"->"image/webp";else->"application/zip"}
+        discardExport()
+        pendingExportName=d.name.replace(Regex("[^a-zA-Z0-9 _-]"),"_").ifBlank{"Nalaro Pics"}+".$ext"
+        pendingExportMime=mime;pendingExportSize=if(project)"Project" else "${d.width} × ${d.height}"
+        busy=true;exportStage=if(project)"Preparing project" else "Rendering"
+        if(project){
+            lifecycleScope.launch{
+                try{
+                    pendingExport=withContext(Dispatchers.IO){
+                        val file=File.createTempFile("nalaro-export-",".pfproj",cacheDir)
+                        try{file.outputStream().use{store.bundle(d,it)};check(file.length()>0){"Empty project"};file}catch(t:Throwable){file.delete();throw t}
+                    }
+                    openExportDestination(false)
+                }catch(t:Throwable){discardExport();show("Export failed: ${t.message}")}
+            }
+            return
+        }
+        val view=gl
+        if(view==null){discardExport();show("Editor not ready");return}
+        // Render while the editor is resumed and inside a frame with a current EGL context.
+        renderer.enqueueFrameTask{
+            try{
+                val bitmap=renderer.export(d)
+                runOnUiThread{
+                    if(isFinishing||isDestroyed){bitmap.recycle();discardExport()}
+                    else lifecycleScope.launch{
+                        try{
+                            exportStage="Encoding"
+                            pendingExport=withContext(Dispatchers.IO){
+                                val file=File.createTempFile("nalaro-export-",".${ext}",cacheDir)
+                                try{
+                                    val fmt=when(format){"JPEG"->Bitmap.CompressFormat.JPEG;"WebP"->if(Build.VERSION.SDK_INT>=30)Bitmap.CompressFormat.WEBP_LOSSY else Bitmap.CompressFormat.WEBP;else->Bitmap.CompressFormat.PNG}
+                                    file.outputStream().use{out->check(bitmap.compress(fmt,quality,out)){"Image encoder failed"};out.flush()}
+                                    check(file.length()>0){"Empty image"};file
+                                }catch(t:Throwable){file.delete();throw t}finally{bitmap.recycle()}
+                            }
+                            openExportDestination(gallery)
+                        }catch(t:Throwable){discardExport();show("Export failed: ${t.message}")}
+                    }
+                }
+            }catch(t:Throwable){runOnUiThread{discardExport();show("Export failed: ${t.message}")}}
+        }
+        view.requestRender()
+    }
+    private fun openExportDestination(gallery:Boolean){
+        if(gallery&&Build.VERSION.SDK_INT>=29){
+            val file=pendingExport?:run{discardExport();show("Export file missing");return}
+            val name=pendingExportName;val mime=pendingExportMime;val size=pendingExportSize
+            exportStage="Saving to gallery"
+            lifecycleScope.launch{
+                try{
+                    withContext(Dispatchers.IO){
+                        val values=ContentValues().apply{
+                            put(MediaStore.Images.Media.DISPLAY_NAME,name)
+                            put(MediaStore.Images.Media.MIME_TYPE,mime)
+                            put(MediaStore.Images.Media.RELATIVE_PATH,Environment.DIRECTORY_PICTURES+"/Nalaro Pics")
+                            put(MediaStore.Images.Media.IS_PENDING,1)
+                        }
+                        val uri=contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI,values)?:error("Cannot create gallery image")
+                        try{
+                            contentResolver.openOutputStream(uri,"w")?.use{out->file.inputStream().use{it.copyTo(out)};out.flush()}?:error("Cannot write gallery image")
+                            val finished=ContentValues().apply{put(MediaStore.Images.Media.IS_PENDING,0)}
+                            check(contentResolver.update(uri,finished,null,null)>0){"Cannot publish gallery image"}
+                        }catch(t:Throwable){runCatching{contentResolver.delete(uri,null,null)};throw t}
+                    }
+                    show("Saved to gallery · $size")
+                }catch(t:Throwable){show("Export failed: ${t.message}")}finally{discardExport()}
+            }
+        }else{
+            exportStage="Choose destination"
+            try{createFile.launch(Intent(Intent.ACTION_CREATE_DOCUMENT).apply{addCategory(Intent.CATEGORY_OPENABLE);type=pendingExportMime;putExtra(Intent.EXTRA_TITLE,pendingExportName);addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)})}
+            catch(t:Throwable){discardExport();show("Cannot open save dialog: ${t.message}")}
+        }
+    }
+    private fun writePreparedExport(uri:Uri){
+        val file=pendingExport?:run{discardExport();show("Export file missing. Try again.");return}
+        val size=pendingExportSize
+        busy=true;exportStage="Saving"
+        lifecycleScope.launch{
+            try{
+                withContext(Dispatchers.IO){contentResolver.openOutputStream(uri,"wt")?.use{out->file.inputStream().use{it.copyTo(out)};out.flush()}?:error("Cannot write file")}
+                show("Saved · $size")
+            }catch(t:Throwable){show("Save failed: ${t.message}")}finally{discardExport()}
+        }
+    }
     @Composable private fun Home(){var blank by remember{mutableStateOf(false)};var sample by remember{mutableStateOf(false)};Column(Modifier.fillMaxSize().padding(20.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(16.dp)){
         Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
             Icon(Icons.Default.PhotoCamera,null,Modifier.size(20.dp),tint=MaterialTheme.colorScheme.primary)
@@ -165,7 +270,7 @@ class MainActivity:ComponentActivity(){
         BackHandler{if(busy)return@BackHandler;if(showLayers)showLayers=false else if(showTools)showTools=false else closeEditor()}
         Column(Modifier.fillMaxSize()){
             Row(Modifier.fillMaxWidth().padding(horizontal=4.dp),verticalAlignment=Alignment.CenterVertically){IconButton({closeEditor()},enabled=!busy){Icon(Icons.AutoMirrored.Filled.ArrowBack,"Home",Modifier.size(19.dp))};Column(Modifier.weight(1f).clickable{rename=true}){Text(doc.name,maxLines=1,fontWeight=FontWeight.Medium);Text(if(saved)"Saved" else "Saving…",style=MaterialTheme.typography.labelSmall,color=Color.Gray)};IconButton({commitGesture();history.undo();publish();persist()},enabled=undo&&!busy){Icon(Icons.AutoMirrored.Filled.Undo,"Undo",Modifier.size(19.dp))};IconButton({commitGesture();history.redo();publish();persist()},enabled=redo&&!busy){Icon(Icons.AutoMirrored.Filled.Redo,"Redo",Modifier.size(19.dp))};Button({export=true},enabled=!busy){Text("Export")}}
-            if(busy)LinearProgressIndicator(Modifier.fillMaxWidth())
+            if(busy){LinearProgressIndicator(Modifier.fillMaxWidth());if(exportStage.isNotEmpty())Text(exportStage,Modifier.padding(horizontal=12.dp,vertical=2.dp),style=MaterialTheme.typography.labelSmall,color=MaterialTheme.colorScheme.onSurfaceVariant)}
             if(pickColorTarget.isNotEmpty())Row(verticalAlignment=Alignment.CenterVertically){Text("Tap image to sample color",Modifier.weight(1f));TextButton({pickColorTarget=""}){Text("Cancel")}};sampledColor?.let{c->Row(verticalAlignment=Alignment.CenterVertically){Box(Modifier.size(28.dp).background(Color(c)));Text(String.format(" #%06X",c and 0xffffff));TextButton({sampledColor=null}){Text("Dismiss")}}}
             AndroidView(factory={ctx->FrameLayout(ctx).apply{
                 val params=FrameLayout.LayoutParams(-1,-1)
@@ -217,7 +322,7 @@ class MainActivity:ComponentActivity(){
         if(timeline){val steps=history.timeline();AlertDialog(onDismissRequest={timeline=false},title={Text("History")},text={Column(Modifier.heightIn(max=360.dp).verticalScroll(rememberScrollState())){TextButton({commitGesture();snapshots=(snapshots+("Snapshot ${snapshots.size+1}" to doc)).takeLast(20)}){Text("Create snapshot")};snapshots.forEach{(name,state)->TextButton({edit{state};timeline=false}){Text("$name · ${state.layers.size} layers")}};steps.forEachIndexed{i,d->TextButton({history.jump(i);publish();persist();timeline=false}){Text("${if(i==history.historyPosition) "• " else ""}$i · ${d.name} · ${d.layers.size} layers · ${d.width}×${d.height}")}}}},confirmButton={TextButton({timeline=false}){Text("Close")}})}
         if(flattenConfirm)AlertDialog(onDismissRequest={flattenConfirm=false},title={Text("Flatten layers?")},text={Text("Create one composite layer. You can undo this action during this session.")},confirmButton={TextButton({flattenConfirm=false;flatten()}){Text("Flatten")}},dismissButton={TextButton({flattenConfirm=false}){Text("Cancel")}})
         if(colorDialog)ColorDialog(doc.active()?.textColor?:-1,{colorDialog=false}){v->colorDialog=false;edit{it.editLayer{l->l.copy(textColor=v)}}}
-        if(export)ExportDialog({export=false}){f,q->export=false;askExport(f,q)}
+        if(export)ExportDialog({export=false}){f,q,gallery->export=false;askExport(f,q,gallery)}
         if(resize)SizeDialog(doc.width,doc.height,{resize=false}){w,h->resize=false;edit{it.resize(w,h)}}
         if(textEdit){val l=doc.active()?.takeIf{it.text!=null&&!addText};TextDialog("Text",l?.text?:"",{textEdit=false;addText=false}){v->textEdit=false;addText=false;if(v.isNotBlank()){edit{d->if(l!=null)d.editLayer(l.id){it.copy(text=v)} else d.add(Layer(name="Text",text=v,sourceWidth=1200,sourceHeight=400,width=.75f,height=(.75f*d.width/d.height/3f).coerceIn(.04f,1f),font="NotoSansDisplay-Bold.ttf"))};chooseTool("Text")}}}
         if(renameLayer){val active=doc.active();if(active!=null)TextDialog("Layer name",active.name,{renameLayer=false}){v->renameLayer=false;if(v.isNotBlank())edit{it.editLayer(active.id){a->a.copy(name=v.trim())}}}else renameLayer=false}
@@ -315,7 +420,16 @@ class MainActivity:ComponentActivity(){
     }}
     @Composable private fun SizeDialog(w:Int,h:Int,close:()->Unit,apply:(Int,Int)->Unit){var width by remember{mutableStateOf(w.toString())};var height by remember{mutableStateOf(h.toString())};val x=width.toIntOrNull();val y=height.toIntOrNull();AlertDialog(onDismissRequest=close,title={Text("Canvas size")},text={Column{OutlinedTextField(width,{width=it},label={Text("Width")},keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Number));OutlinedTextField(height,{height=it},label={Text("Height")},keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Number));Text("Export limit: 16 MP",style=MaterialTheme.typography.labelSmall,color=MaterialTheme.colorScheme.onSurfaceVariant)}},confirmButton={TextButton({apply(x!!,y!!)},enabled=x!=null&&y!=null&&x in 1..24000&&y in 1..24000){Text("Apply")}},dismissButton={TextButton(close){Text("Cancel")}})}
     @Composable private fun TextDialog(title:String,initial:String,close:()->Unit,apply:(String)->Unit){var value by remember{mutableStateOf(initial)};AlertDialog(onDismissRequest=close,title={Text(title)},text={OutlinedTextField(value,{value=it},modifier=Modifier.fillMaxWidth())},confirmButton={TextButton({apply(value)}){Text("Apply")}},dismissButton={TextButton(close){Text("Cancel")}})}
-    @Composable private fun ExportDialog(close:()->Unit,apply:(String,Int)->Unit){var f by remember{mutableStateOf("PNG")};var q by remember{mutableFloatStateOf(.95f)};AlertDialog(onDismissRequest=close,title={Text("Export")},text={Column{ChipRow(listOf("PNG","JPEG","WebP","Project"),f){f=it};if(f=="JPEG"||f=="WebP"){Text("Quality ${(q*100).roundToInt()}% ");CompactSlider(q,.1f,1f,true,{q=it},modifier=Modifier.fillMaxWidth())};Text(if(f=="Project")"Original assets and editable layers" else "${doc.width} × ${doc.height}")}},confirmButton={TextButton({apply(f,(q*100).roundToInt())}){Text("Save as…")}},dismissButton={TextButton(close){Text("Cancel")}})}
+    @Composable private fun ExportDialog(close:()->Unit,apply:(String,Int,Boolean)->Unit){
+        var f by remember{mutableStateOf("PNG")};var q by remember{mutableFloatStateOf(.95f)}
+        val canGallery=f!="Project"&&Build.VERSION.SDK_INT>=29
+        AlertDialog(onDismissRequest=close,title={Text("Export")},text={Column{
+            ChipRow(listOf("PNG","JPEG","WebP","Project"),f){f=it}
+            if(f=="JPEG"||f=="WebP"){Text("Quality ${(q*100).roundToInt()}%");CompactSlider(q,.1f,1f,true,{q=it},modifier=Modifier.fillMaxWidth())}
+            Text(if(f=="Project")"Editable project" else "${doc.width} × ${doc.height}",style=MaterialTheme.typography.bodyMedium)
+            if(canGallery){Spacer(Modifier.height(10.dp));Button({apply(f,(q*100).roundToInt(),true)},Modifier.fillMaxWidth()){Icon(Icons.Default.Download,null,Modifier.size(18.dp));Spacer(Modifier.width(8.dp));Text("Save to gallery")}}
+        }},confirmButton={TextButton({apply(f,(q*100).roundToInt(),false)}){Text("Save as…")}},dismissButton={TextButton(close){Text("Cancel")}})
+    }
     private var last=Point(0f,0f);private var distance=0f;private var multi=false;private var stroke:Stroke?=null;private var lastTap=0L
     private fun viewport(w:Int,h:Int):Point {val scale=min(w.toFloat()/doc.width,h.toFloat()/doc.height)*renderer.zoom;return Point((doc.width*scale).coerceAtLeast(1f),(doc.height*scale).coerceAtLeast(1f))}
     private fun point(w:Int,h:Int,x:Float,y:Float):Point {val v=viewport(w,h);return Point((x-w/2f-renderer.pan.x)/v.x+.5f,(y-h/2f-renderer.pan.y)/v.y+.5f)}
@@ -405,7 +519,7 @@ class MainActivity:ComponentActivity(){
         }
         if(next!=l||doc.active()!=l)update{it.editLayer(l.id){next}}
     }
-    private fun sampleColor(p:Point,target:String){val view=gl?:return;val d=doc;view.queueEvent{try{val b=renderer.thumbnail(d,512);val c=try{b.getPixel((p.x*b.width).toInt().coerceIn(0,b.width-1),(p.y*b.height).toInt().coerceIn(0,b.height-1))}finally{b.recycle()};runOnUiThread{sampledColor=c;if(target=="brush")rasterColor=c else if(doc.id==d.id&&doc.selected==d.selected)edit{it.editLayer{a->a.copy(textColor=c)}}}}catch(t:Throwable){runOnUiThread{show("Color sample failed")}}finally{view.requestRender()}}}
+    private fun sampleColor(p:Point,target:String){val view=gl?:return;val d=doc;renderer.enqueueFrameTask{try{val b=renderer.thumbnail(d,512);val c=try{b.getPixel((p.x*b.width).toInt().coerceIn(0,b.width-1),(p.y*b.height).toInt().coerceIn(0,b.height-1))}finally{b.recycle()};runOnUiThread{sampledColor=c;if(target=="brush")rasterColor=c else if(doc.id==d.id&&doc.selected==d.selected)edit{it.editLayer{a->a.copy(textColor=c)}}}}catch(t:Throwable){runOnUiThread{show("Color sample failed")}}finally{view.requestRender()}};view.requestRender()}
     private fun touch(w:Int,h:Int,e:MotionEvent){
         if(busy)return
         val x=e.x;val y=e.y;val p=point(w,h,x,y)
