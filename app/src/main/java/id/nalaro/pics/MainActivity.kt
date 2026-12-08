@@ -167,7 +167,7 @@ class MainActivity:ComponentActivity(){
                 val params=FrameLayout.LayoutParams(-1,-1)
                 val surface=GLSurfaceView(ctx).apply{setEGLContextClientVersion(3);setEGLConfigChooser(8,8,8,8,0,0);preserveEGLContextOnPause=true;setRenderer(renderer);renderMode=GLSurfaceView.RENDERMODE_WHEN_DIRTY}
                 gl=surface;addView(surface,params)
-                val controls=SelectionOverlay();overlay=controls;addView(controls,FrameLayout.LayoutParams(-1,-1))
+                val controls=SelectionOverlay();this@MainActivity.overlay=controls;addView(controls,FrameLayout.LayoutParams(-1,-1))
             }},modifier=Modifier.weight(1f).fillMaxWidth(),update={redraw()},onReset=null,onRelease={gl?.onPause();gl=null;overlay=null})
             Row(Modifier.fillMaxWidth().padding(horizontal=6.dp),verticalAlignment=Alignment.CenterVertically){
                 TextButton({renderer.zoom=1f;renderer.pan=Point(0f,0f);redraw()}){Text("Fit")}
