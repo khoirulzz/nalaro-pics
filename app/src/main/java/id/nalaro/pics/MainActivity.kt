@@ -303,13 +303,13 @@ class MainActivity:ComponentActivity(){
             }}}
             if(!focusCanvas){HorizontalDivider()
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal=8.dp,vertical=2.dp),horizontalArrangement=Arrangement.spacedBy(5.dp)){
+                CompactTool("Image",Icons.Default.AddPhotoAlternate,false,!busy){chooseImage(false)}
                 val options=toolsFor(doc.active())
-                val order=listOf("Transform","Crop","Mask","Adjust","Looks","Blend","Surface","Brush","Text","View")
+                val order=listOf("Transform","Adjust","Crop","Mask","Looks","Blend","Surface","Brush","Text","View")
                 order.filter{it in options}.forEach{n->
                     val label=when(n){"Transform"->"Move";"Mask"->"Remove BG";"Brush"->"Retouch";"Surface"->"Smart Surface";else->n}
                     CompactTool(label,when(n){"Transform"->Icons.Default.OpenWith;"Crop"->Icons.Default.Crop;"Mask"->Icons.Default.ContentCut;"Adjust"->Icons.Default.Tune;"Looks"->Icons.Default.Filter;"Blend"->Icons.Default.Layers;"Surface"->Icons.Default.GridOn;"Brush"->Icons.Default.Brush;"Text"->Icons.Default.TextFields;else->Icons.Default.ZoomIn},tool==n,!busy){if(n==tool&&showTools){showTools=false;paintArmed=false;redraw()}else chooseTool(n);if(n=="Text"&&doc.active()?.text==null){addText=true;textEdit=true}}
                 }
-                CompactTool("Image",Icons.Default.AddPhotoAlternate,false,!busy){chooseImage(false)}
                 CompactTool("Text",Icons.Default.TextFields,false,!busy){addText=true;textEdit=true}
                 CompactTool("Sticker",Icons.Default.EmojiEmotions,false,!busy){stickers=true}
                 Box{CompactTool("More",Icons.Default.MoreHoriz,false,!busy){more=true}
@@ -471,11 +471,12 @@ class MainActivity:ComponentActivity(){
         }
         return candidates.firstOrNull{l->
             val q=layerPoint(l,doc,p);val data=hitCache[hitKey(doc,l)] ?: return@firstOrNull true
-            if(data.image.at(q)<20)return@firstOrNull false
+            val near=listOf(q,Point(q.x-.015f,q.y),Point(q.x+.015f,q.y),Point(q.x,q.y-.015f),Point(q.x,q.y+.015f))
+            if(near.none{data.image.at(it)>=20&&(data.mask?.at(it)?:255)>=20})return@firstOrNull false
             // Last nearby mask stroke wins; the source alpha is always respected.
             val radiusScale=min(l.sourceWidth,l.sourceHeight).toFloat()
             val last=l.strokes.asReversed().firstOrNull{st->st.points.any{v->hypot((q.x-v.x)*l.sourceWidth,(q.y-v.y)*l.sourceHeight)<st.radius*radiusScale}}
-            when(last?.mode){MaskMode.ERASE->false;MaskMode.RESTORE->true;else->(data.mask?.at(q)?:255)>=20}
+            when(last?.mode){MaskMode.ERASE->false;MaskMode.RESTORE->true;else->true}
         } ?: candidates.firstOrNull{it.id==doc.selected}
     }
     private fun findHandle(l:Layer,w:Int,h:Int,x:Float,y:Float):Int{
@@ -564,8 +565,12 @@ class MainActivity:ComponentActivity(){
                 if(hit!=null){
                     val changed=hit.id!=doc.selected
                     select(hit.id)
-                    if(changed){tool=if(hit.text!=null)"Text" else "Transform";showTools=false;redraw()}
-                    if(!hit.locked&&tool!="Crop")drag=CanvasDrag(hit,p,"move")
+                    if(changed){
+                        if(hit.text!=null){if(tool !in listOf("Transform","Text","Crop","Blend"))tool="Text"}
+                        else if(tool=="Text")tool="Transform"
+                        redraw()
+                    }
+                    if(!hit.locked&&tool!="Crop"&&(tool=="Transform"||hit.id!=doc.layers.firstOrNull()?.id))drag=CanvasDrag(hit,p,"move")
                 }
                 // Empty space pans the canvas without losing the current edit target.
             }
