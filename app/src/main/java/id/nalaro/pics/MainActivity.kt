@@ -8,6 +8,15 @@ import android.opengl.GLSurfaceView
 import android.os.Bundle
 import android.view.MotionEvent
 import android.widget.Toast
+import android.widget.FrameLayout
+import android.view.View
+import android.graphics.Canvas as AndroidCanvas
+import android.graphics.Paint
+import android.graphics.Path
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.layout.ContentScale
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -44,11 +53,17 @@ class MainActivity:ComponentActivity(){
     private lateinit var store:ProjectStore
     private lateinit var renderer:GpuRenderer
     private var gl:GLSurfaceView?=null
+    private var overlay:SelectionOverlay?=null
+    private var showTools by mutableStateOf(true)
+    private var drag:CanvasDrag?=null
+    private var pinchLayer=false
+    private var pinchAngle=0f
+    private data class CanvasDrag(val layer:Layer,val start:Point,val mode:String,val handle:Int=-1)
     private var history=History(Document());private var doc by mutableStateOf(history.current)
     private var home by mutableStateOf(true);private var projects by mutableStateOf(emptyList<Document>())
     private var busy by mutableStateOf(false);private var message by mutableStateOf("");private var saved by mutableStateOf(true)
     private var undo by mutableStateOf(false);private var redo by mutableStateOf(false)
-    private var tool by mutableStateOf("Adjust");private var group by mutableStateOf("Light")
+    private var tool by mutableStateOf("Transform");private var group by mutableStateOf("Light")
     private var brushMode by mutableStateOf(MaskMode.ERASE);private var brushSize by mutableFloatStateOf(.03f)
     private var brushFeather by mutableFloatStateOf(.3f);private var compare by mutableStateOf(false)
     private var snapshots by mutableStateOf(emptyList<Pair<String,Document>>());private var pickColorTarget by mutableStateOf("");private var sampledColor by mutableStateOf<Int?>(null)
@@ -70,17 +85,25 @@ class MainActivity:ComponentActivity(){
     override fun onResume(){super.onResume();gl?.onResume()}
     override fun onPause(){if(::store.isInitialized&&!home){commitGesture();persist()};gl?.onPause();super.onPause()}
     private fun show(s:String){message=s;Toast.makeText(this,s,Toast.LENGTH_LONG).show()}
-    private fun publish(){doc=history.current;renderer.document=doc;undo=history.canUndo;redo=history.canRedo;gl?.requestRender()}
+    private fun redraw(){gl?.requestRender();overlay?.invalidate()}
+    private fun toolsFor(l:Layer?):List<String> = when {
+        l==null -> listOf("Text","Stickers","View")
+        l.locked || !l.visible -> listOf("Transform","View")
+        l.text!=null -> listOf("Transform","Text","Crop","Blend","View")
+        else -> listOf("Transform","Crop","Adjust","Looks","Mask","Brush","Blend","Surface","View")
+    }
+    private fun publish(){doc=history.current;if(tool !in toolsFor(doc.active())){tool=if(doc.active()?.text!=null)"Text" else "Transform";if(doc.active()==null)tool="View"};renderer.document=doc;undo=history.canUndo;redo=history.canRedo;redraw()}
     private fun persist(){if(home)return;saved=false;saves.trySend(doc)}
     private fun edit(f:(Document)->Document){if(busy)return;history.edit(f);publish();persist()}
     private fun update(f:(Document)->Document){if(busy)return;history.update(f);publish()}
     private fun commitGesture(){val active=history.inTransaction;history.commit();publish();if(active)persist()}
     private fun cancel(){history.cancel();publish()}
-    private fun select(id:String){commitGesture();history.select(id);publish();persist()}
-    private fun open(d:Document){history.reset(d);snapshots=emptyList();pickColorTarget="";sampledColor=null;home=false;tool="Adjust";group="Light";compare=false;renderer.compare=false;renderer.zoom=1f;renderer.pan=Point(0f,0f);publish();persist()}
-    private fun closeEditor(){if(busy)return;commitGesture();persist();updateThumb();home=true;gl=null;lifecycleScope.launch{delay(250);projects=withContext(Dispatchers.IO){store.list()}}}
-    private fun importImage(uri:Uri,base:Boolean){if(busy)return;commitGesture();val start=if(base)Document(name="Untitled")else doc;busy=true;lifecycleScope.launch{try{val l=withContext(Dispatchers.IO){store.importImage(start,uri,base)};if(base){open(start.copy(name=l.name.substringBeforeLast('.').ifBlank{"Photo"},width=l.sourceWidth,height=l.sourceHeight).add(l))}else if(doc.id==start.id){history.edit{it.add(l)};publish();persist();tool="Transform"}}catch(e:Throwable){show("Import: ${e.message}")}finally{busy=false}}}
-    private fun bundled(path:String,base:Boolean){if(busy)return;commitGesture();val start=if(base)Document()else doc;busy=true;lifecycleScope.launch{try{val l=withContext(Dispatchers.IO){store.importBundled(start,path,base)};if(base)open(start.copy(name=l.name,width=l.sourceWidth,height=l.sourceHeight).add(l))else if(doc.id==start.id){history.edit{it.add(l)};publish();persist();tool="Transform"}}catch(t:Throwable){show("Import: ${t.message}")}finally{busy=false}}}
+    private fun select(id:String){if(doc.selected==id)return;commitGesture();tapCutout=false;sourcePicking=false;pickColorTarget="";rasterSource=null;history.select(id);publish();showTools=true;persist()}
+    private fun chooseTool(n:String){commitGesture();drag=null;tapCutout=false;sourcePicking=false;pickColorTarget="";tool=n;showTools=true;redraw()}
+    private fun open(d:Document){history.reset(d);snapshots=emptyList();pickColorTarget="";sampledColor=null;home=false;tool="Transform";showTools=true;group="Light";compare=false;drag=null;renderer.compare=false;renderer.zoom=1f;renderer.pan=Point(0f,0f);publish();persist()}
+    private fun closeEditor(){if(busy)return;commitGesture();persist();updateThumb();home=true;gl=null;overlay=null;lifecycleScope.launch{delay(250);projects=withContext(Dispatchers.IO){store.list()}}}
+    private fun importImage(uri:Uri,base:Boolean){if(busy)return;commitGesture();val start=if(base)Document(name="Untitled")else doc;busy=true;lifecycleScope.launch{try{val l=withContext(Dispatchers.IO){store.importImage(start,uri,base)};if(base){open(start.copy(name=l.name.substringBeforeLast('.').ifBlank{"Photo"},width=l.sourceWidth,height=l.sourceHeight).add(l))}else if(doc.id==start.id){history.edit{it.add(l)};publish();persist();chooseTool("Transform")}}catch(e:Throwable){show("Import: ${e.message}")}finally{busy=false}}}
+    private fun bundled(path:String,base:Boolean){if(busy)return;commitGesture();val start=if(base)Document()else doc;busy=true;lifecycleScope.launch{try{val l=withContext(Dispatchers.IO){store.importBundled(start,path,base)};if(base)open(start.copy(name=l.name,width=l.sourceWidth,height=l.sourceHeight).add(l))else if(doc.id==start.id){history.edit{it.add(l)};publish();persist();chooseTool("Transform")}}catch(t:Throwable){show("Import: ${t.message}")}finally{busy=false}}}
     private fun segment(mode:String,tap:Point?=null){if(busy)return;commitGesture();val d=doc;val l=d.active()?.takeIf{!it.locked&&it.text==null}?:return;val t=tolerance;busy=true;lifecycleScope.launch{try{val asset=withContext(Dispatchers.Default){val b=store.decode(d.id,l,768);try{val w=b.width;val h=b.height;val pixels=IntArray(w*h);b.getPixels(pixels,0,w,0,0,w,h);val m=Bitmap.createBitmap(Segmentation.mask(pixels,w,h,mode,t,3,tap),w,h,Bitmap.Config.ARGB_8888);try{withContext(Dispatchers.IO){store.saveBitmap(d.id,m)}}finally{m.recycle()}}finally{b.recycle()}};if(doc.id==d.id){history.edit{it.editLayer(l.id){a->a.copy(maskAsset=asset,strokes=emptyList())}};publish();persist()}}catch(t:Throwable){show("Cutout failed: ${t.message}")}finally{busy=false}}}
     private fun flatten(){if(busy||doc.layers.isEmpty())return;commitGesture();val d=doc;val view=gl?:return;busy=true;view.queueEvent{try{val b=renderer.export(d);runOnUiThread{lifecycleScope.launch{try{val asset=withContext(Dispatchers.IO){try{store.saveBitmap(d.id,b)}finally{b.recycle()}};if(doc.id==d.id){history.edit{it.copy(layers=emptyList(),selected=null).add(fittedLayer("Flattened",asset,d.width,d.height,d,true))};publish();persist()}}catch(t:Throwable){show("Flatten failed: ${t.message}")}finally{busy=false}}}}catch(t:Throwable){runOnUiThread{busy=false;show("Flatten failed: ${t.message}")}}finally{view.requestRender()}}}
     private fun updateThumb(){val d=doc;val view=gl?:return;if(d.layers.isEmpty())return;view.queueEvent{runCatching{val b=renderer.thumbnail(d);try{store.saveThumbnail(d.id,b)}finally{b.recycle()}};view.requestRender()}}
@@ -89,27 +112,76 @@ class MainActivity:ComponentActivity(){
     private fun writeExport(uri:Uri){val d=doc;busy=true;val format=exportFormat;val quality=exportQuality;if(projectExport){lifecycleScope.launch{try{withContext(Dispatchers.IO){contentResolver.openOutputStream(uri,"wt")?.use{store.bundle(d,it)}?:error("Cannot write project")};show("Editable project exported")}catch(e:Throwable){show("Export failed: ${e.message}")}finally{busy=false}};return}
         val view=gl?:run{busy=false;show("Editor not ready");return};view.queueEvent{try{val bitmap=renderer.export(d);runOnUiThread{lifecycleScope.launch{try{withContext(Dispatchers.IO){try{val fmt=when(format){"JPEG"->Bitmap.CompressFormat.JPEG;"WebP"->if(android.os.Build.VERSION.SDK_INT>=30)Bitmap.CompressFormat.WEBP_LOSSY else Bitmap.CompressFormat.WEBP;else->Bitmap.CompressFormat.PNG};contentResolver.openOutputStream(uri,"wt")?.use{check(bitmap.compress(fmt,quality,it)){"Encoder failed"};it.flush()}?:error("Cannot write file")}finally{bitmap.recycle()}};show("Export complete · ${d.width} × ${d.height}")}catch(e:Throwable){show("Export failed: ${e.message}")}finally{busy=false}}}}catch(t:Throwable){runOnUiThread{busy=false;show("Export failed: ${t.message}")}}finally{view.requestRender()}}}
     @Composable private fun Home(){var blank by remember{mutableStateOf(false)};var sample by remember{mutableStateOf(false)};Column(Modifier.fillMaxSize().padding(20.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(16.dp)){
-        Text("NALARO / PICS",style=MaterialTheme.typography.labelLarge,color=MaterialTheme.colorScheme.primary);Text("Make it yours.",style=MaterialTheme.typography.headlineLarge,fontWeight=FontWeight.Bold);Text("Offline image workspace · 2.0.1",color=Color.Gray)
+        Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+            Icon(Icons.Default.AutoAwesome,null,tint=MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.width(8.dp));Text("NALARO / PICS",style=MaterialTheme.typography.titleMedium,fontWeight=FontWeight.Bold,modifier=Modifier.weight(1f))
+            Text("OFFLINE STUDIO",style=MaterialTheme.typography.labelSmall,color=MaterialTheme.colorScheme.primary)
+        }
+        HomeHero()
         Button({chooseImage(true)},Modifier.fillMaxWidth(),enabled=!busy){Icon(Icons.Default.AddPhotoAlternate,null);Spacer(Modifier.width(8.dp));Text("Open photo")}
         Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){OutlinedButton({blank=true},Modifier.weight(1f),enabled=!busy){Text("New canvas")};OutlinedButton({pickProject.launch(arrayOf("application/zip","application/octet-stream","*/*"))},Modifier.weight(1f),enabled=!busy){Text("Import project")}}
         OutlinedButton({sample=true},Modifier.fillMaxWidth(),enabled=!busy){Text("Sample gallery")};if(busy)LinearProgressIndicator(Modifier.fillMaxWidth());Text("Recent projects",style=MaterialTheme.typography.titleMedium);if(projects.isEmpty())Text("Your editable projects will appear here.",color=Color.Gray)
         projects.sortedByDescending{it.favorite}.forEach{p->Card(Modifier.fillMaxWidth().clickable(enabled=!busy){open(p)}){Row(Modifier.padding(12.dp),verticalAlignment=Alignment.CenterVertically){val thumb=produceState<androidx.compose.ui.graphics.ImageBitmap?>(null,p.id,store.thumbnail(p.id).lastModified()){value=withContext(Dispatchers.IO){android.graphics.BitmapFactory.decodeFile(store.thumbnail(p.id).path)?.asImageBitmap()}};thumb.value?.let{Image(it,null,Modifier.size(56.dp))};Column(Modifier.weight(1f).padding(8.dp)){Text(p.name,fontWeight=FontWeight.Medium);Text("${p.width} × ${p.height} · ${p.layers.size} layers",color=Color.Gray)};IconButton({lifecycleScope.launch{try{withContext(Dispatchers.IO){store.save(p.copy(favorite=!p.favorite))};projects=withContext(Dispatchers.IO){store.list()}}catch(t:Throwable){show("Favorite failed: ${t.message}")}}}){Icon(if(p.favorite)Icons.Default.Star else Icons.Default.StarBorder,"Favorite")}}}}
         if(message.isNotEmpty())Text(message,color=Color.Gray)
     };if(sample)AssetDialog("samples",{sample=false}){path->sample=false;bundled(path,true)};if(blank)SizeDialog(1080,1080,{blank=false}){w,h->blank=false;open(Document(width=w,height=h))}}
-    @Composable private fun Editor(){var export by remember{mutableStateOf(false)};var resize by remember{mutableStateOf(false)};var textEdit by remember{mutableStateOf(false)};var rename by remember{mutableStateOf(false)};var showLayers by remember{mutableStateOf(false)};var showTools by remember{mutableStateOf(true)};var timeline by remember{mutableStateOf(false)};var stickers by remember{mutableStateOf(false)};var colorDialog by remember{mutableStateOf(false)};var flattenConfirm by remember{mutableStateOf(false)};var metadata by remember{mutableStateOf(false)}
+    @Composable private fun HomeHero(){
+        val photo=produceState<androidx.compose.ui.graphics.ImageBitmap?>(null){value=withContext(Dispatchers.IO){runCatching{assets.open("samples/danau_alpen.jpg").use{android.graphics.BitmapFactory.decodeStream(it, null, android.graphics.BitmapFactory.Options().apply{inSampleSize=2})}?.asImageBitmap()}.getOrNull()}}
+        Box(Modifier.fillMaxWidth().height(244.dp).clip(RoundedCornerShape(24.dp)).background(Color(0xff273440))){
+            photo.value?.let{Image(it,"Landscape photo editing preview",Modifier.fillMaxSize(),contentScale=ContentScale.Crop)}
+            Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Transparent,Color(0x4410141a),Color(0xee10141a)))))
+            Row(Modifier.align(Alignment.TopStart).padding(16.dp).clip(RoundedCornerShape(20.dp)).background(Color(0xaa111821)).padding(horizontal=12.dp,vertical=8.dp),verticalAlignment=Alignment.CenterVertically){Icon(Icons.Default.Tune,null,Modifier.size(16.dp),tint=Color.White);Spacer(Modifier.width(6.dp));Text("Creative workspace",color=Color.White,style=MaterialTheme.typography.labelMedium)}
+            Column(Modifier.align(Alignment.BottomStart).padding(20.dp)){Text("Make it yours.",style=MaterialTheme.typography.headlineLarge,fontWeight=FontWeight.Bold,color=Color.White);Spacer(Modifier.height(4.dp));Text("Color. Compose. Create.",color=Color(0xffd8e6ed));Text("Your photos, your perspective.",style=MaterialTheme.typography.bodySmall,color=Color(0xffd8e6ed))}
+        }
+    }
+    @Composable private fun Editor(){var export by remember{mutableStateOf(false)};var resize by remember{mutableStateOf(false)};var textEdit by remember{mutableStateOf(false)};var rename by remember{mutableStateOf(false)};var showLayers by remember{mutableStateOf(false)};var timeline by remember{mutableStateOf(false)};var stickers by remember{mutableStateOf(false)};var colorDialog by remember{mutableStateOf(false)};var flattenConfirm by remember{mutableStateOf(false)};var metadata by remember{mutableStateOf(false)};var more by remember{mutableStateOf(false)}
         BackHandler{if(busy)return@BackHandler;if(showLayers)showLayers=false else if(showTools)showTools=false else closeEditor()}
         Column(Modifier.fillMaxSize()){
-            Row(Modifier.fillMaxWidth().padding(horizontal=4.dp),verticalAlignment=Alignment.CenterVertically){IconButton({closeEditor()},enabled=!busy){Icon(Icons.AutoMirrored.Filled.ArrowBack,"Home")};Column(Modifier.weight(1f).clickable{rename=true}){Text(doc.name,maxLines=1,fontWeight=FontWeight.Medium);Text(if(saved)"Saved" else "Saving…",style=MaterialTheme.typography.labelSmall,color=Color.Gray)};IconButton({history.undo();publish();persist()},enabled=undo&&!busy){Icon(Icons.AutoMirrored.Filled.Undo,"Undo")};IconButton({history.redo();publish();persist()},enabled=redo&&!busy){Icon(Icons.AutoMirrored.Filled.Redo,"Redo")};Button({export=true},enabled=!busy){Text("Export")}}
+            Row(Modifier.fillMaxWidth().padding(horizontal=4.dp),verticalAlignment=Alignment.CenterVertically){IconButton({closeEditor()},enabled=!busy){Icon(Icons.AutoMirrored.Filled.ArrowBack,"Home")};Column(Modifier.weight(1f).clickable{rename=true}){Text(doc.name,maxLines=1,fontWeight=FontWeight.Medium);Text(if(saved)"Saved" else "Saving…",style=MaterialTheme.typography.labelSmall,color=Color.Gray)};IconButton({commitGesture();history.undo();publish();persist()},enabled=undo&&!busy){Icon(Icons.AutoMirrored.Filled.Undo,"Undo")};IconButton({commitGesture();history.redo();publish();persist()},enabled=redo&&!busy){Icon(Icons.AutoMirrored.Filled.Redo,"Redo")};Button({export=true},enabled=!busy){Text("Export")}}
             if(busy)LinearProgressIndicator(Modifier.fillMaxWidth())
             if(pickColorTarget.isNotEmpty())Row(verticalAlignment=Alignment.CenterVertically){Text("Tap image to sample color",Modifier.weight(1f));TextButton({pickColorTarget=""}){Text("Cancel")}};sampledColor?.let{c->Row(verticalAlignment=Alignment.CenterVertically){Box(Modifier.size(28.dp).background(Color(c)));Text(String.format(" #%06X",c and 0xffffff));TextButton({sampledColor=null}){Text("Dismiss")}}}
-            AndroidView(factory={ctx->GLSurfaceView(ctx).apply{setEGLContextClientVersion(3);setEGLConfigChooser(8,8,8,8,0,0);preserveEGLContextOnPause=true;setRenderer(renderer);renderMode=GLSurfaceView.RENDERMODE_WHEN_DIRTY;gl=this;setOnTouchListener{v,e->touch(v.width,v.height,e);true}}},modifier=Modifier.weight(1f).fillMaxWidth(),update={it.requestRender()},onReset=null,onRelease={if(gl===it)gl=null;it.onPause()})
-            Row(Modifier.fillMaxWidth().padding(horizontal=8.dp),verticalAlignment=Alignment.CenterVertically){TextButton({renderer.zoom=1f;renderer.pan=Point(0f,0f);gl?.requestRender()}){Text("Fit")};TextButton({compare=!compare;renderer.compare=compare;gl?.requestRender()}){Text(if(compare)"Edited" else "Original")};TextButton({timeline=true}){Text("History")};Text("${doc.width} × ${doc.height}",Modifier.weight(1f),style=MaterialTheme.typography.labelSmall,color=Color.Gray);IconButton({showLayers=!showLayers}){Icon(Icons.Default.Layers,"Layers")};IconButton({chooseImage(false)},enabled=!busy){Icon(Icons.Default.AddPhotoAlternate,"Add image")}}
+            AndroidView(factory={ctx->FrameLayout(ctx).apply{
+                val params=FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,FrameLayout.LayoutParams.MATCH_PARENT)
+                val surface=GLSurfaceView(ctx).apply{setEGLContextClientVersion(3);setEGLConfigChooser(8,8,8,8,0,0);preserveEGLContextOnPause=true;setRenderer(renderer);renderMode=GLSurfaceView.RENDERMODE_WHEN_DIRTY}
+                gl=surface;addView(surface,params)
+                val controls=SelectionOverlay();overlay=controls;addView(controls,FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,FrameLayout.LayoutParams.MATCH_PARENT))
+            }},modifier=Modifier.weight(1f).fillMaxWidth(),update={redraw()},onReset=null,onRelease={gl?.onPause();gl=null;overlay=null})
+            Row(Modifier.fillMaxWidth().padding(horizontal=6.dp),verticalAlignment=Alignment.CenterVertically){
+                TextButton({renderer.zoom=1f;renderer.pan=Point(0f,0f);redraw()}){Text("Fit")}
+                TextButton({compare=!compare;renderer.compare=compare;redraw()}){Text(if(compare)"Edited" else "Original")}
+                IconButton({timeline=true}){Icon(Icons.Default.History,"History")}
+                Text("${doc.width} × ${doc.height}",Modifier.weight(1f),style=MaterialTheme.typography.labelSmall,color=Color.Gray,maxLines=1)
+                IconButton({showLayers=!showLayers}){Icon(Icons.Default.Layers,"Layers")}
+                IconButton({chooseImage(false)},enabled=!busy){Icon(Icons.Default.AddPhotoAlternate,"Add image")}
+            }
+            Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(horizontal=14.dp,vertical=2.dp),verticalAlignment=Alignment.CenterVertically){
+                Icon(if(doc.active()?.text!=null)Icons.Default.TextFields else Icons.Default.Layers,null,Modifier.size(16.dp),tint=MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.width(8.dp))
+                Text(doc.active()?.let{it.name+when{it.locked->" · Locked";!it.visible->" · Hidden";else->""}}?:"No layer selected",Modifier.weight(1f),style=MaterialTheme.typography.labelMedium,maxLines=1)
+                TextButton({showTools=!showTools;redraw()}){Text(if(showTools)"Hide tools" else "Show tools")}
+            }
             if(showLayers)LayerList()
             if(showTools){val layer=doc.active();Column(Modifier.fillMaxWidth().heightIn(max=250.dp).verticalScroll(rememberScrollState()).padding(horizontal=16.dp,vertical=4.dp)){
                 if(layer==null){Text("Add an image or text to start editing.")}
-                else when(tool){"Adjust"->Adjustments(layer);"Transform"->Transform(layer);"Surface"->SurfacePanel(layer);"Mask"->MaskPanel(layer);"Brush"->BrushPanel();"Looks"->Looks(layer);"Text"->{if(layer.text!=null){Button({textEdit=true}){Text("Edit text")};Row(Modifier.horizontalScroll(rememberScrollState())){listOf("#FFFFFF","#000000","#E64949","#A0CAFF","#FFC857").forEach{c->Box(Modifier.padding(4.dp).size(40.dp).background(Color(AColor.parseColor(c))).clickable{edit{it.editLayer{l->l.copy(textColor=AColor.parseColor(c))}}})}};TextButton({colorDialog=true}){Text("Custom RGB / HEX")};TextButton({pickColorTarget="text";sampledColor=null}){Text("Pick from image")};ChipRow(textTemplates,layer.textTemplate){n->edit{it.editLayer{l->l.copy(textTemplate=n)}}};val fonts=remember{assets.list("fonts")?.filter{it.endsWith(".ttf")||it.endsWith(".otf")}.orEmpty()};ChipRow(fonts,layer.font){n->edit{it.editLayer{l->l.copy(font=n)}}}}else TextButton({textEdit=true}){Text("Add text")}}}
-            }}
-            HorizontalDivider();Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(4.dp),horizontalArrangement=Arrangement.spacedBy(4.dp)){listOf("Adjust","Transform","Surface","Mask","Brush","Looks","Text","Stickers","Flatten","Info","Canvas").forEach{n->FilterChip(selected=tool==n&&showTools,onClick={commitGesture();if(n=="Canvas")resize=true else if(n=="Stickers")stickers=true else if(n=="Flatten")flattenConfirm=true else if(n=="Info")metadata=true else{tool=n;showTools=true;if(n=="Text"&&doc.active()?.text==null)textEdit=true}},label={Text(n)})}}
+                else if(layer.locked||!layer.visible){Text("This layer is locked or hidden. Open Layers to unlock or show it.",color=Color.Gray)}
+                else key(layer.id,tool){when(tool){"Adjust"->Adjustments(layer);"Transform"->Transform(layer);"Crop"->CropPanel(layer);"Blend"->BlendPanel(layer);"View"->Text("Drag to pan when zoomed. Pinch to zoom the canvas.",color=Color.Gray);"Surface"->SurfacePanel(layer);"Mask"->MaskPanel(layer);"Brush"->BrushPanel();"Looks"->Looks(layer);"Text"->{if(layer.text!=null){Button({textEdit=true}){Text("Edit text")};Row(Modifier.horizontalScroll(rememberScrollState())){listOf("#FFFFFF","#000000","#E64949","#A0CAFF","#FFC857").forEach{c->Box(Modifier.padding(4.dp).size(40.dp).background(Color(AColor.parseColor(c))).clickable{edit{it.editLayer{l->l.copy(textColor=AColor.parseColor(c))}}})}};TextButton({colorDialog=true}){Text("Custom RGB / HEX")};TextButton({pickColorTarget="text";sampledColor=null}){Text("Pick from image")};ChipRow(textTemplates,layer.textTemplate){n->edit{it.editLayer{l->l.copy(textTemplate=n)}}};val fonts=remember{assets.list("fonts")?.filter{it.endsWith(".ttf")||it.endsWith(".otf")}.orEmpty()};ChipRow(fonts,layer.font){n->edit{it.editLayer{l->l.copy(font=n)}}}}else TextButton({textEdit=true}){Text("Add text")}}}
+            }}}
+            HorizontalDivider()
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal=8.dp,vertical=2.dp),horizontalArrangement=Arrangement.spacedBy(5.dp)){
+                val options=toolsFor(doc.active())
+                val order=listOf("Transform","Crop","Mask","Adjust","Looks","Blend","Surface","Brush","Text","View")
+                order.filter{it in options}.forEach{n->
+                    val label=when(n){"Transform"->"Move";"Mask"->"Remove BG";"Brush"->"Retouch";"Surface"->"Smart Surface";else->n}
+                    FilterChip(selected=tool==n&&showTools,onClick={chooseTool(n);if(n=="Text"&&doc.active()?.text==null)textEdit=true},label={Text(label)},enabled=!busy)
+                }
+            }
+            Row(Modifier.fillMaxWidth().padding(horizontal=8.dp,vertical=2.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.SpaceBetween){
+                TextButton({chooseImage(false)},enabled=!busy){Icon(Icons.Default.AddPhotoAlternate,null,Modifier.size(18.dp));Spacer(Modifier.width(4.dp));Text("Image")}
+                TextButton({textEdit=true},enabled=!busy){Icon(Icons.Default.TextFields,null,Modifier.size(18.dp));Spacer(Modifier.width(4.dp));Text(if(doc.active()?.text!=null)"Edit text" else "Text")}
+                TextButton({stickers=true},enabled=!busy){Icon(Icons.Default.EmojiEmotions,null,Modifier.size(18.dp));Spacer(Modifier.width(4.dp));Text("Sticker")}
+                Box{TextButton({more=true},enabled=!busy){Icon(Icons.Default.MoreHoriz,"More project tools");Text("More")}
+                    DropdownMenu(expanded=more,onDismissRequest={more=false}){DropdownMenuItem(text={Text("Canvas size")},onClick={more=false;resize=true});DropdownMenuItem(text={Text("Flatten layers")},onClick={more=false;flattenConfirm=true});DropdownMenuItem(text={Text("Project info")},onClick={more=false;metadata=true})}
+                }
+            }
         }
         if(stickers)AssetDialog("stickers",{stickers=false}){path->stickers=false;bundled(path,false)}
         if(metadata){val a=doc.layers.firstOrNull{it.asset.isNotBlank()};val info=produceState("",a?.asset){value=withContext(Dispatchers.IO){if(a==null)"No original image" else runCatching{val ex=android.media.ExifInterface(store.asset(doc.id,a.asset).path);listOfNotNull(ex.getAttribute(android.media.ExifInterface.TAG_MAKE),ex.getAttribute(android.media.ExifInterface.TAG_MODEL),ex.getAttribute(android.media.ExifInterface.TAG_DATETIME)).joinToString(" · ").ifBlank{"No camera metadata"}}.getOrDefault("No camera metadata")}};AlertDialog(onDismissRequest={metadata=false},title={Text("Project information")},text={Text("${doc.name}\n${doc.width} × ${doc.height} · ${doc.layers.size} layers\n${info.value}\n\nImage export strips original EXIF metadata by re-encoding. Editable project export retains original assets.")},confirmButton={TextButton({metadata=false}){Text("Close")}})}
@@ -118,7 +190,7 @@ class MainActivity:ComponentActivity(){
         if(colorDialog)ColorDialog(doc.active()?.textColor?:-1,{colorDialog=false}){v->colorDialog=false;edit{it.editLayer{l->l.copy(textColor=v)}}}
         if(export)ExportDialog({export=false}){f,q->export=false;askExport(f,q)}
         if(resize)SizeDialog(doc.width,doc.height,{resize=false}){w,h->resize=false;edit{it.resize(w,h)}}
-        if(textEdit){val l=doc.active()?.takeIf{it.text!=null};TextDialog("Text",l?.text?:"",{textEdit=false}){v->textEdit=false;if(v.isNotBlank())edit{d->if(l!=null)d.editLayer(l.id){it.copy(text=v)} else d.add(Layer(name="Text",text=v,sourceWidth=1200,sourceHeight=400,width=.75f,height=.75f*d.width/d.height/3f,font="NotoSansDisplay-Bold.ttf"))}}}
+        if(textEdit){val l=doc.active()?.takeIf{it.text!=null};TextDialog("Text",l?.text?:"",{textEdit=false}){v->textEdit=false;if(v.isNotBlank()){edit{d->if(l!=null)d.editLayer(l.id){it.copy(text=v)} else d.add(Layer(name="Text",text=v,sourceWidth=1200,sourceHeight=400,width=.75f,height=(.75f*d.width/d.height/3f).coerceIn(.04f,1f),font="NotoSansDisplay-Bold.ttf"))};chooseTool("Text")}}}
         if(rename)TextDialog("Project name",doc.name,{rename=false}){v->rename=false;if(v.isNotBlank())edit{it.copy(name=v)}}
     }
     @Composable private fun AssetDialog(folder:String,close:()->Unit,choose:(String)->Unit){val names=remember(folder){assets.list(folder)?.filter{it.endsWith(".jpg")||it.endsWith(".png")}.orEmpty()};AlertDialog(onDismissRequest=close,title={Text(if(folder=="samples")"Sample gallery" else "Stickers")},text={Column(Modifier.heightIn(max=400.dp).verticalScroll(rememberScrollState())){names.forEach{n->Row(Modifier.fillMaxWidth().clickable{choose("$folder/$n")}.padding(8.dp),verticalAlignment=Alignment.CenterVertically){val thumb=produceState<androidx.compose.ui.graphics.ImageBitmap?>(null,n){value=withContext(Dispatchers.IO){runCatching{assets.open("$folder/$n").use{android.graphics.BitmapFactory.decodeStream(it)}?.let{b->val size=max(b.width,b.height);val small=if(size>128)Bitmap.createScaledBitmap(b,max(1,b.width*128/size),max(1,b.height*128/size),true)else b;if(small!==b)b.recycle();small.asImageBitmap()}}.getOrNull()}};thumb.value?.let{Image(it,null,Modifier.size(56.dp))};Text(n.substringBeforeLast('.').replace('_',' '),Modifier.padding(8.dp))}}}},confirmButton={TextButton(close){Text("Close")}})}
@@ -127,14 +199,37 @@ class MainActivity:ComponentActivity(){
     @Composable private fun ChipRow(options:List<String>,active:String,select:(String)->Unit){Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)){options.forEach{n->FilterChip(selected=n==active,onClick={commitGesture();select(n)},label={Text(n.replace('_',' '))},enabled=!busy)}}}
     @Composable private fun Param(label:String,value:Float,min:Float=-1f,max:Float=1f,default:Float=0f,change:(Float)->Unit){
         Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){Text(label,Modifier.weight(1f),style=MaterialTheme.typography.bodyMedium);Text("${(value*100).roundToInt()}",fontWeight=FontWeight.SemiBold);IconButton({change((value-.01f).coerceIn(min,max));commitGesture()},enabled=!busy){Icon(Icons.Default.Remove,"Decrease")};IconButton({change((value+.01f).coerceIn(min,max));commitGesture()},enabled=!busy){Icon(Icons.Default.Add,"Increase")};TextButton({change(default.coerceIn(min,max));commitGesture()},enabled=!busy){Text("Reset")}}
-        Slider(value=value.coerceIn(min,max),onValueChange=change,onValueChangeFinished={commitGesture()},valueRange=min..max,enabled=!busy&&doc.active()?.locked!=true)
+        Slider(value=value.coerceIn(min,max),onValueChange=change,onValueChangeFinished={commitGesture()},valueRange=min..max,enabled=!busy&&doc.active()?.locked!=true&&doc.active()?.visible!=false)
     }
     @Composable private fun Adjustments(l:Layer){ChipRow(groups.keys.toList(),group){group=it};val controls=groups[group].orEmpty();var key by remember(group){mutableStateOf(controls.firstOrNull()?.key?:"")};ChipRow(controls.map{it.label},controls.find{it.key==key}?.label?:""){n->key=controls.first{it.label==n}.key};val c=controls.find{it.key==key}?:return;Param(c.label,l.adjustments[c.key]?:0f,c.min,c.max){v->update{it.editLayer{a->a.copy(adjustments=a.adjustments+(c.key to v))}}};TextButton({edit{it.editLayer{a->a.copy(adjustments=emptyMap())}}}){Text("Reset adjustments")}}
-    @Composable private fun Transform(l:Layer){Param("Opacity",l.opacity,0f,1f,1f,{v->update{it.editLayer{a->a.copy(opacity=v)}}});Param("Scale",l.width,.05f,2f,1f,{v->update{it.editLayer{a->a.copy(width=v,height=a.height*v/a.width)}}});Param("Rotation",l.angle/180f,-1f,1f,0f,{v->update{it.editLayer{a->a.copy(angle=v*180f)}}});ChipRow(Blend.entries.map{it.name},l.blend.name){n->edit{it.editLayer{a->a.copy(blend=Blend.valueOf(n))}}};Row{TextButton({edit{it.editLayer{a->a.copy(flipX=!a.flipX)}}}){Text("Flip X")};TextButton({edit{it.editLayer{a->a.copy(flipY=!a.flipY)}}}){Text("Flip Y")};TextButton({edit{it.editLayer{a->a.copy(x=.5f,y=.5f)}}}){Text("Center")}}
-        val c=l.crop;Param("Crop left",c[0],0f,.45f,0f,{v->update{it.editLayer{a->a.copy(crop=a.crop.toMutableList().apply{set(0,v)}.toList())}}});Param("Crop right",1-c[2],0f,.45f,0f,{v->update{it.editLayer{a->a.copy(crop=a.crop.toMutableList().apply{set(2,1-v)}.toList())}}});Param("Crop top",c[1],0f,.45f,0f,{v->update{it.editLayer{a->a.copy(crop=a.crop.toMutableList().apply{set(1,v)}.toList())}}});Param("Crop bottom",1-c[3],0f,.45f,0f,{v->update{it.editLayer{a->a.copy(crop=a.crop.toMutableList().apply{set(3,1-v)}.toList())}}})}
-    @Composable private fun SurfacePanel(l:Layer){val s=l.surface;ChipRow(Material.entries.map{it.name},s.material.name){n->edit{it.editLayer{a->a.copy(surface=a.surface.copy(material=Material.valueOf(n)))}}};ChipRow(Ink.entries.map{it.name},s.ink.name){n->edit{it.editLayer{a->a.copy(surface=a.surface.copy(ink=Ink.valueOf(n)))}}};Param("Displacement",s.displacement,0f,1f,.35f,{v->surface{it.copy(displacement=v)}});Param("Texture",s.texture,0f,1f,.7f,{v->surface{it.copy(texture=v)}});Param("Lighting",s.light,0f,1f,.85f,{v->surface{it.copy(light=v)}});Param("Edge integration",s.edge,0f,1f,.15f,{v->surface{it.copy(edge=v)}});Text("Mesh · select control point",style=MaterialTheme.typography.labelMedium);var p by remember{mutableIntStateOf(4)};for(y in 0..2){Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){for(x in 0..2){val k=y*3+x;FilterChip(selected=p==k,onClick={commitGesture();p=k},label={Text("${k+1}")})}}};Param("Mesh X",s.mesh[p].x,-.4f,.4f,0f,{v->surface{it.copy(mesh=it.mesh.toMutableList().apply{set(p,get(p).copy(x=v))}.toList())}});Param("Mesh Y",s.mesh[p].y,-.4f,.4f,0f,{v->surface{it.copy(mesh=it.mesh.toMutableList().apply{set(p,get(p).copy(y=v))}.toList())}});TextButton({edit{it.editLayer{a->a.copy(surface=Surface())}}}){Text("Reset surface")}}
+    @Composable private fun Transform(l:Layer){
+        Text("Drag an object to move it. Corners resize, side handles stretch, top handle rotates. Pinch the selected object to scale and rotate.",style=MaterialTheme.typography.bodySmall,color=Color.Gray)
+        Row(Modifier.horizontalScroll(rememberScrollState())){
+            TextButton({edit{it.editLayer{a->a.copy(flipX=!a.flipX)}}}){Text("Flip X")}
+            TextButton({edit{it.editLayer{a->a.copy(flipY=!a.flipY)}}}){Text("Flip Y")}
+            TextButton({edit{it.editLayer{a->a.copy(x=.5f,y=.5f)}}}){Text("Center")}
+            TextButton({edit{it.editLayer{a->a.copy(angle=0f)}}}){Text("Straighten")}
+        }
+        Text("${(l.width*doc.width).roundToInt()} × ${(l.height*doc.height).roundToInt()} px · ${l.angle.roundToInt()}°",style=MaterialTheme.typography.labelSmall,color=Color.Gray)
+    }
+    @Composable private fun CropPanel(l:Layer){
+        Text("Drag the blue crop handles directly on the object. Hidden pixels are preserved.",style=MaterialTheme.typography.bodySmall,color=Color.Gray)
+        Row{TextButton({edit{it.editLayer{a->a.copy(crop=listOf(0f,0f,1f,1f))}}}){Text("Reset crop")};TextButton({chooseTool("Transform")}){Text("Done")}}
+    }
+    @Composable private fun BlendPanel(l:Layer){
+        Param("Opacity",l.opacity,0f,1f,1f,{v->update{it.editLayer{a->a.copy(opacity=v)}}})
+        ChipRow(Blend.entries.map{it.name},l.blend.name){n->edit{it.editLayer{a->a.copy(blend=Blend.valueOf(n))}}}
+    }
+    @Composable private fun SurfacePanel(l:Layer){val s=l.surface;ChipRow(Material.entries.map{it.name},s.material.name){n->edit{it.editLayer{a->a.copy(surface=a.surface.copy(material=Material.valueOf(n)))}}};ChipRow(Ink.entries.map{it.name},s.ink.name){n->edit{it.editLayer{a->a.copy(surface=a.surface.copy(ink=Ink.valueOf(n)))}}};Param("Displacement",s.displacement,0f,1f,.35f,{v->surface{it.copy(displacement=v)}});Param("Texture",s.texture,0f,1f,.7f,{v->surface{it.copy(texture=v)}});Param("Lighting",s.light,0f,1f,.85f,{v->surface{it.copy(light=v)}});Param("Edge integration",s.edge,0f,1f,.15f,{v->surface{it.copy(edge=v)}});Text("Mesh · drag the grid on canvas or fine-tune a point below",style=MaterialTheme.typography.labelMedium);var p by remember{mutableIntStateOf(4)};for(y in 0..2){Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){for(x in 0..2){val k=y*3+x;FilterChip(selected=p==k,onClick={commitGesture();p=k},label={Text("${k+1}")})}}};Param("Mesh X",s.mesh[p].x,-.4f,.4f,0f,{v->surface{it.copy(mesh=it.mesh.toMutableList().apply{set(p,get(p).copy(x=v))}.toList())}});Param("Mesh Y",s.mesh[p].y,-.4f,.4f,0f,{v->surface{it.copy(mesh=it.mesh.toMutableList().apply{set(p,get(p).copy(y=v))}.toList())}});TextButton({edit{it.editLayer{a->a.copy(surface=Surface())}}}){Text("Reset surface")}}
     private fun surface(f:(Surface)->Surface)=update{it.editLayer{a->a.copy(surface=f(a.surface))}}
-    @Composable private fun MaskPanel(l:Layer){ChipRow(MaskMode.entries.map{it.name},brushMode.name){brushMode=MaskMode.valueOf(it)};Param("Brush size",brushSize,.005f,.2f,.03f,{brushSize=it});Param("Feather",brushFeather,0f,1f,.3f,{brushFeather=it});Param("Tolerance",tolerance,0f,1f,.38f,{tolerance=it});Row(Modifier.horizontalScroll(rememberScrollState())){TextButton({segment("auto")}){Text("Auto cutout")};TextButton({tapCutout=true}){Text(if(tapCutout)"Tap background" else "Tap removal")};TextButton({segment("logo")}){Text("Logo")};TextButton({segment("sky")}){Text("Sky")}};Text("Paint on the image to erase or restore alpha. Pinch to zoom.",color=Color.Gray);TextButton({edit{it.editLayer{a->a.copy(strokes=emptyList(),maskAsset="")}}}){Text("Reset mask (${l.strokes.size} strokes)")}}
+    @Composable private fun MaskPanel(l:Layer){
+        Text("Remove background",style=MaterialTheme.typography.titleSmall)
+        Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){Button({segment("auto")},Modifier.weight(1f),enabled=!busy){Text("Auto remove")};OutlinedButton({tapCutout=!tapCutout;redraw()},Modifier.weight(1f),enabled=!busy){Text(if(tapCutout)"Cancel tap" else "Tap background")}}
+        Text(if(tapCutout)"Tap the background area on the selected image." else "Refine the cutout with erase and restore brushes.",style=MaterialTheme.typography.bodySmall,color=Color.Gray)
+        Row(Modifier.horizontalScroll(rememberScrollState())){TextButton({segment("logo")}){Text("Logo")};TextButton({segment("sky")}){Text("Sky")};TextButton({edit{it.editLayer{a->a.copy(strokes=emptyList(),maskAsset="")}}}){Text("Reset mask")}}
+        ChipRow(MaskMode.entries.map{it.name},brushMode.name){brushMode=MaskMode.valueOf(it)}
+        Param("Brush size",brushSize,.005f,.2f,.03f,{brushSize=it});Param("Feather",brushFeather,0f,1f,.3f,{brushFeather=it});Param("Tolerance",tolerance,0f,1f,.38f,{tolerance=it})
+    }
     @Composable private fun Looks(l:Layer){var category by remember{mutableStateOf("Foto")};ChipRow(photoFilters.map{it.category}.distinct(),category){category=it};val filters=photoFilters.filter{it.category==category};FilterPreviews(l,filters);Param("Filter intensity",l.filterStrength,0f,1f,1f,{v->update{it.editLayer{a->a.copy(filterStrength=v)}}});val names=remember{listOf("None")+(assets.list("luts")?.filter{it.endsWith(".cube")}.orEmpty())};ChipRow(names,l.lut.ifBlank{"None"}){n->edit{it.editLayer{a->a.copy(lut=if(n=="None")"" else n)}}};TextButton({pickLut.launch(arrayOf("*/*"))},enabled=!busy){Text("Import .cube LUT")};Param("LUT intensity",l.lutStrength,0f,1f,1f,{v->update{it.editLayer{a->a.copy(lutStrength=v)}}});Row{TextButton({savePreset(l)}){Text("Save preset")};TextButton({loadPreset()}){Text("Apply preset")}}}
     @Composable private fun FilterPreviews(l:Layer,filters:List<PhotoFilter>){val d=doc;val views=remember(d.id,l.id,l.asset,l.text,l.adjustments,l.raster,l.maskAsset,l.lut,filters){mutableStateMapOf<String,androidx.compose.ui.graphics.ImageBitmap>()};LaunchedEffect(d.id,l.id,l.asset,l.text,l.adjustments,l.raster,l.maskAsset,l.lut,filters){val view=gl?:return@LaunchedEffect;for(filter in filters){if(!isActive)break;val result=CompletableDeferred<androidx.compose.ui.graphics.ImageBitmap?>();view.queueEvent{try{val thumbLayer=l.copy(x=.5f,y=.5f,width=1f,height=1f,angle=0f,flipX=false,flipY=false,visible=true,opacity=1f,blend=Blend.NORMAL,surface=Surface(),crop=listOf(0f,0f,1f,1f),filter=filter.id,filterStrength=1f);val sample=d.copy(width=l.sourceWidth,height=l.sourceHeight,layers=listOf(thumbLayer));result.complete(renderer.thumbnail(sample,112).asImageBitmap())}catch(t:Throwable){result.complete(null)}finally{view.requestRender()}};withTimeoutOrNull(1500){result.await()}?.let{views[filter.id]=it}}};Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)){filters.forEach{f->Column(Modifier.width(80.dp).background(if(l.filter==f.id)MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.surface).clickable{edit{it.editLayer{a->a.copy(filter=f.id)}}}.padding(4.dp),horizontalAlignment=Alignment.CenterHorizontally){views[f.id]?.let{Image(it,null,Modifier.size(72.dp))}?:Box(Modifier.size(72.dp));Text(f.name,style=MaterialTheme.typography.labelSmall,maxLines=1)}}}}
     private fun savePreset(l:Layer){getSharedPreferences("presets",MODE_PRIVATE).edit().putString("last",org.json.JSONObject(l.adjustments).toString()).apply();show("Preset saved")}
@@ -147,14 +242,128 @@ class MainActivity:ComponentActivity(){
     @Composable private fun TextDialog(title:String,initial:String,close:()->Unit,apply:(String)->Unit){var value by remember{mutableStateOf(initial)};AlertDialog(onDismissRequest=close,title={Text(title)},text={OutlinedTextField(value,{value=it},modifier=Modifier.fillMaxWidth())},confirmButton={TextButton({apply(value)}){Text("Apply")}},dismissButton={TextButton(close){Text("Cancel")}})}
     @Composable private fun ExportDialog(close:()->Unit,apply:(String,Int)->Unit){var f by remember{mutableStateOf("PNG")};var q by remember{mutableFloatStateOf(.95f)};AlertDialog(onDismissRequest=close,title={Text("Export")},text={Column{ChipRow(listOf("PNG","JPEG","WebP","Project"),f){f=it};if(f=="JPEG"||f=="WebP"){Text("Quality ${(q*100).roundToInt()}% ");Slider(q,{q=it},valueRange=.1f..1f)};Text(if(f=="Project")"Original assets and editable layers" else "${doc.width} × ${doc.height} · full resolution (within GPU limits)")}},confirmButton={TextButton({apply(f,(q*100).roundToInt())}){Text("Save as…")}},dismissButton={TextButton(close){Text("Cancel")}})}
     private var last=Point(0f,0f);private var distance=0f;private var multi=false;private var stroke:Stroke?=null;private var lastTap=0L
-    private fun point(w:Int,h:Int,x:Float,y:Float):Point=Point((x-w/2f-renderer.pan.x)/(renderer.fit.x.coerceAtLeast(1f)*renderer.zoom)+.5f,(y-h/2f-renderer.pan.y)/(renderer.fit.y.coerceAtLeast(1f)*renderer.zoom)+.5f)
+    private fun viewport(w:Int,h:Int):Point {val scale=min(w.toFloat()/doc.width,h.toFloat()/doc.height)*renderer.zoom;return Point((doc.width*scale).coerceAtLeast(1f),(doc.height*scale).coerceAtLeast(1f))}
+    private fun point(w:Int,h:Int,x:Float,y:Float):Point {val v=viewport(w,h);return Point((x-w/2f-renderer.pan.x)/v.x+.5f,(y-h/2f-renderer.pan.y)/v.y+.5f)}
+    private fun screen(w:Int,h:Int,p:Point):Point{val v=viewport(w,h);return Point((p.x-.5f)*v.x+w/2f+renderer.pan.x,(p.y-.5f)*v.y+h/2f+renderer.pan.y)}
+    private fun visualLocal(l:Layer,p:Point):Point {val q=layerPoint(l,doc,p);return Point(if(l.flipX)1-q.x else q.x,if(l.flipY)1-q.y else q.y)}
+    private fun documentPoint(l:Layer,q:Point):Point{
+        val x=(q.x-.5f)*l.width*doc.width;val y=(q.y-.5f)*l.height*doc.height;val a=l.angle*PI/180
+        return Point(l.x+((x*cos(a)-y*sin(a))/doc.width).toFloat(),l.y+((x*sin(a)+y*cos(a))/doc.height).toFloat())
+    }
+    private fun bounds(l:Layer):List<Point>{
+        val c=l.crop;val left=if(l.flipX)1-c[2] else c[0];val right=if(l.flipX)1-c[0] else c[2];val top=if(l.flipY)1-c[3] else c[1];val bottom=if(l.flipY)1-c[1] else c[3];val cx=(left+right)/2;val cy=(top+bottom)/2
+        return listOf(Point(left,top),Point(cx,top),Point(right,top),Point(right,cy),Point(right,bottom),Point(cx,bottom),Point(left,bottom),Point(left,cy)).map{documentPoint(l,it)}
+    }
+    private fun layerHandles(l:Layer,w:Int,h:Int):List<Point>{
+        if(tool=="Surface")return l.surface.mesh.mapIndexed{i,q->screen(w,h,documentPoint(l,Point((i%3)/2f+q.x,(i/3)/2f+q.y)))}
+        val b=bounds(l).map{screen(w,h,it)}
+        val top=b[1];val center=screen(w,h,Point(l.x,l.y));val len=hypot(top.x-center.x,top.y-center.y).coerceAtLeast(1f);val offset=32*resources.displayMetrics.density
+        return b+Point(top.x+(top.x-center.x)*offset/len,top.y+(top.y-center.y)*offset/len)
+    }
+    private fun hitLayer(p:Point):Layer? = doc.layers.asReversed().firstOrNull{l->
+        if(!l.visible||l.opacity<=0f)false else{val q=layerPoint(l,doc,p);q.x in l.crop[0]..l.crop[2]&&q.y in l.crop[1]..l.crop[3]}
+    }
+    private fun findHandle(l:Layer,w:Int,h:Int,x:Float,y:Float):Int{
+        if(l.locked||!l.visible||tool !in listOf("Transform","Crop","Surface"))return -1
+        val b=layerHandles(l,w,h);val candidates=if(tool=="Crop")b.indices.filter{it<8} else b.indices.toList()
+        return candidates.minByOrNull{hypot(b[it].x-x,b[it].y-y)}?.takeIf{hypot(b[it].x-x,b[it].y-y)<=24*resources.displayMetrics.density}?:-1
+    }
+    private inner class SelectionOverlay:View(this@MainActivity){
+        private val paint=Paint(Paint.ANTI_ALIAS_FLAG)
+        private val density=resources.displayMetrics.density
+        private fun line(c:AndroidCanvas,a:Point,b:Point){c.drawLine(a.x,a.y,b.x,b.y,paint)}
+        override fun onDraw(c:AndroidCanvas){
+            super.onDraw(c);val l=doc.active()?:return
+            if(compare||!l.visible||tool in listOf("View","Mask","Brush")||pickColorTarget.isNotEmpty())return
+            val b=bounds(l).map{screen(width,height,it)}
+            paint.color=if(l.locked)0xffa7adb5.toInt() else 0xff8ecbff.toInt();paint.style=Paint.Style.STROKE;paint.strokeWidth=1.5f*density
+            val path=Path().apply{moveTo(b[0].x,b[0].y);for(i in listOf(2,4,6))lineTo(b[i].x,b[i].y);close()};c.drawPath(path,paint)
+            if(l.locked||tool !in listOf("Transform","Crop","Surface"))return
+            val handles=layerHandles(l,width,height)
+            if(tool=="Surface"){for(i in 0..8){if(i%3<2)line(c,handles[i],handles[i+1]);if(i/3<2)line(c,handles[i],handles[i+3])}}
+            if(tool=="Transform")line(c,handles[1],handles[8])
+            handles.forEachIndexed{i,p->if(tool!="Crop"||i<8){paint.style=Paint.Style.FILL;paint.color=0xff131922.toInt();c.drawCircle(p.x,p.y,7*density,paint);paint.style=Paint.Style.STROKE;paint.color=0xffa0d3ff.toInt();paint.strokeWidth=2*density;c.drawCircle(p.x,p.y,7*density,paint)}}
+        }
+        override fun onTouchEvent(event:MotionEvent):Boolean{touch(width,height,event);if(event.actionMasked==MotionEvent.ACTION_UP)performClick();return true}
+        override fun performClick():Boolean{super.performClick();return true}
+    }
+    private fun applyDrag(g:CanvasDrag,p:Point){
+        val l=g.layer;val dx=p.x-g.start.x;val dy=p.y-g.start.y;val h=g.handle
+        val q=visualLocal(l,p);val start=visualLocal(l,g.start)
+        val deltaX=q.x-start.x;val deltaY=q.y-start.y
+        val left=h in listOf(0,6,7);val right=h in listOf(2,3,4);val top=h in listOf(0,1,2);val bottom=h in listOf(4,5,6)
+        val next=when(g.mode){
+            "crop"->{val b=l.crop.toMutableList();val mx=if(l.flipX)-deltaX else deltaX;val my=if(l.flipY)-deltaY else deltaY
+                if(left||right){val i=if(left!=l.flipX)0 else 2;b[i]=(b[i]+mx).coerceIn(if(i==0)0f else b[0]+.02f,if(i==0)b[2]-.02f else 1f)}
+                if(top||bottom){val i=if(top!=l.flipY)1 else 3;b[i]=(b[i]+my).coerceIn(if(i==1)0f else b[1]+.02f,if(i==1)b[3]-.02f else 1f)}
+                l.copy(crop=b.toList())
+            }
+            "mesh"->{val m=l.surface.mesh.toMutableList();val o=m[h];m[h]=Point((o.x+deltaX).coerceIn(-.4f,.4f),(o.y+deltaY).coerceIn(-.4f,.4f));l.copy(surface=l.surface.copy(mesh=m.toList()))}
+            "rotate"->{val a=atan2((g.start.y-l.y)*doc.height,(g.start.x-l.x)*doc.width);val b=atan2((p.y-l.y)*doc.height,(p.x-l.x)*doc.width);l.copy(angle=(l.angle+(b-a)*180f/PI.toFloat()+540f)%360f-180f)}
+            "resize"->{val x=if(left)-deltaX else deltaX;val y=if(top)-deltaY else deltaY;val scale=(1f+x+y).coerceIn(.02f,10f);l.copy(width=(l.width*scale).coerceIn(.015f,8f),height=(l.height*scale).coerceIn(.015f,8f))}
+            "stretch"->{l.copy(width=if(left||right)(l.width*(1+2*(if(left)-deltaX else deltaX))).coerceIn(.015f,8f) else l.width,height=if(top||bottom)(l.height*(1+2*(if(top)-deltaY else deltaY))).coerceIn(.015f,8f) else l.height)}
+            else->{val nx=l.x+dx;val ny=l.y+dy;l.copy(x=nx.coerceIn(-4f,5f),y=ny.coerceIn(-4f,5f))}
+        }
+        if(next!=l||doc.active()!=l)update{it.editLayer(l.id){next}}
+    }
     private fun sampleColor(p:Point,target:String){val view=gl?:return;val d=doc;view.queueEvent{try{val b=renderer.thumbnail(d,512);val c=try{b.getPixel((p.x*b.width).toInt().coerceIn(0,b.width-1),(p.y*b.height).toInt().coerceIn(0,b.height-1))}finally{b.recycle()};runOnUiThread{sampledColor=c;if(target=="brush")rasterColor=c else if(doc.id==d.id&&doc.selected==d.selected)edit{it.editLayer{a->a.copy(textColor=c)}}}}catch(t:Throwable){runOnUiThread{show("Color sample failed")}}finally{view.requestRender()}}}
-    private fun touch(w:Int,h:Int,e:MotionEvent){if(busy)return;val x=e.x;val y=e.y;val p=point(w,h,x,y);val l=doc.active();when(e.actionMasked){
-        MotionEvent.ACTION_DOWN->{last=Point(x,y);multi=false;distance=0f;stroke=null;rasterStroke=null;if(pickColorTarget.isNotEmpty()){val target=pickColorTarget;pickColorTarget="";multi=true;sampleColor(p,target);return};if(tool=="Mask"&&tapCutout&&l!=null){tapCutout=false;multi=true;segment("tap",layerPoint(l,doc,p));return};if(tool=="Brush"&&l!=null&&!l.locked){val q=layerPoint(l,doc,p);if(sourcePicking){sourcePicking=false;rasterSource=q;multi=true;return};rasterStroke=RasterStroke(listOf(q),brushSize,rasterMode,rasterColor,rasterStrength,rasterSource);update{it.editLayer{a->a.copy(raster=a.raster+rasterStroke!!)}}};if(tool=="Mask"&&l!=null&&!l.locked){val q=layerPoint(l,doc,p);stroke=Stroke(listOf(q),brushSize,brushMode,brushFeather);update{it.editLayer{a->a.copy(strokes=a.strokes+stroke!!)}}}}
-        MotionEvent.ACTION_POINTER_DOWN->{commitGesture();stroke=null;rasterStroke=null;multi=true;if(e.pointerCount>=2){distance=hypot((e.getX(0)-e.getX(1)).toDouble(),(e.getY(0)-e.getY(1)).toDouble()).toFloat();last=Point((e.getX(0)+e.getX(1))/2,(e.getY(0)+e.getY(1))/2)}}
-        MotionEvent.ACTION_MOVE->{if(e.pointerCount>=2){val n=hypot((e.getX(0)-e.getX(1)).toDouble(),(e.getY(0)-e.getY(1)).toDouble()).toFloat();val center=Point((e.getX(0)+e.getX(1))/2,(e.getY(0)+e.getY(1))/2);if(distance>0){renderer.zoom=(renderer.zoom*n/distance).coerceIn(1f,8f);renderer.pan=Point(renderer.pan.x+center.x-last.x,renderer.pan.y+center.y-last.y);gl?.requestRender()};distance=n;last=center;multi=true}else if(!multi){val dx=x-last.x;val dy=y-last.y;if(tool=="Brush"&&l!=null&&rasterStroke!=null){val q=layerPoint(l,doc,p);val st=rasterStroke!!;if(hypot(q.x-st.points.last().x,q.y-st.points.last().y)>.003){val n=st.copy(points=st.points+q);rasterStroke=n;update{it.editLayer{a->a.copy(raster=a.raster.dropLast(1)+n)}}}}else if(tool=="Mask"&&l!=null&&stroke!=null){val q=layerPoint(l,doc,p);val s=stroke!!;if(hypot(q.x-s.points.last().x,q.y-s.points.last().y)>.002){val n=s.copy(points=s.points+q);stroke=n;update{it.editLayer{a->a.copy(strokes=a.strokes.dropLast(1)+n)}}}}else if((tool=="Transform"||tool=="Surface")&&l!=null&&!l.locked){update{it.editLayer{a->a.copy(x=a.x+dx/(renderer.fit.x*renderer.zoom),y=a.y+dy/(renderer.fit.y*renderer.zoom))}}}else if(renderer.zoom>1f){renderer.pan=Point(renderer.pan.x+dx,renderer.pan.y+dy);gl?.requestRender()};last=Point(x,y)}}
-        MotionEvent.ACTION_POINTER_UP->{distance=0f;multi=true}
-        MotionEvent.ACTION_UP->{val was=history.inTransaction;commitGesture();stroke=null;rasterStroke=null;if(!multi&&!was&&e.eventTime-lastTap<300){renderer.zoom=1f;renderer.pan=Point(0f,0f);gl?.requestRender()};lastTap=e.eventTime;multi=false}
-        MotionEvent.ACTION_CANCEL->{cancel();stroke=null;rasterStroke=null;multi=false;distance=0f}
-    }}
+    private fun touch(w:Int,h:Int,e:MotionEvent){
+        if(busy)return
+        val x=e.x;val y=e.y;val p=point(w,h,x,y)
+        when(e.actionMasked){
+            MotionEvent.ACTION_DOWN->{
+                last=Point(x,y);multi=false;distance=0f;stroke=null;rasterStroke=null;drag=null;pinchLayer=false
+                val l=doc.active()
+                if(pickColorTarget.isNotEmpty()){val target=pickColorTarget;pickColorTarget="";multi=true;sampleColor(p,target);return}
+                if(compare||tool=="View")return
+                if(tool=="Mask"||tool=="Brush"){
+                    if(l==null||l.locked||!l.visible||l.text!=null)return
+                    val q=layerPoint(l,doc,p)
+                    if(q.x !in l.crop[0]..l.crop[2]||q.y !in l.crop[1]..l.crop[3])return
+                    if(tool=="Mask"&&tapCutout){tapCutout=false;multi=true;segment("tap",q);return}
+                    if(tool=="Brush"){if(sourcePicking){sourcePicking=false;rasterSource=q;multi=true;return};rasterStroke=RasterStroke(listOf(q),brushSize,rasterMode,rasterColor,rasterStrength,rasterSource);update{it.editLayer(l.id){a->a.copy(raster=a.raster+rasterStroke!!)}}}
+                    else{stroke=Stroke(listOf(q),brushSize,brushMode,brushFeather);update{it.editLayer(l.id){a->a.copy(strokes=a.strokes+stroke!!)}}}
+                    return
+                }
+                val handle=if(l!=null)findHandle(l,w,h,x,y)else -1
+                if(l!=null&&handle>=0){
+                    val mode=when{tool=="Crop"->"crop";tool=="Surface"->"mesh";handle==8->"rotate";handle%2==0->"resize";else->"stretch"}
+                    drag=CanvasDrag(l,p,mode,handle);return
+                }
+                val hit=hitLayer(p)
+                if(hit!=null){select(hit.id);if(!hit.locked&&tool!="Crop"&&tool!="Surface")drag=CanvasDrag(hit,p,"move")}
+                else{if(doc.selected!=null){commitGesture();history.select(null);publish();persist()}}
+            }
+            MotionEvent.ACTION_POINTER_DOWN->{
+                if(e.pointerCount!=2)return
+                val transform=drag!=null&&tool=="Transform"&&doc.active()?.locked==false
+                if(!transform)commitGesture()
+                stroke=null;rasterStroke=null;drag=null;multi=true;pinchLayer=transform
+                val dx=e.getX(1)-e.getX(0);val dy=e.getY(1)-e.getY(0)
+                distance=hypot(dx,dy);pinchAngle=atan2(dy,dx);last=Point((e.getX(0)+e.getX(1))/2,(e.getY(0)+e.getY(1))/2)
+            }
+            MotionEvent.ACTION_MOVE->{
+                if(e.pointerCount>=2){
+                    val dx=e.getX(1)-e.getX(0);val dy=e.getY(1)-e.getY(0);val n=hypot(dx,dy);val a=atan2(dy,dx)
+                    val center=Point((e.getX(0)+e.getX(1))/2,(e.getY(0)+e.getY(1))/2)
+                    if(distance>0&&n>0){
+                        val v=viewport(w,h);val scale=(n/distance).coerceIn(.5f,2f)
+                        if(pinchLayer){update{it.editLayer{l->l.copy(x=(l.x+(center.x-last.x)/v.x).coerceIn(-4f,5f),y=(l.y+(center.y-last.y)/v.y).coerceIn(-4f,5f),width=(l.width*scale).coerceIn(.015f,8f),height=(l.height*scale).coerceIn(.015f,8f),angle=(l.angle+(a-pinchAngle)*180f/PI.toFloat()+540f)%360f-180f)}}}
+                        else{val old=point(w,h,last.x,last.y);renderer.zoom=(renderer.zoom*scale).coerceIn(1f,8f);val nv=viewport(w,h);renderer.pan=Point(center.x-w/2f-(old.x-.5f)*nv.x,center.y-h/2f-(old.y-.5f)*nv.y);redraw()}
+                    }
+                    distance=n;pinchAngle=a;last=center;multi=true
+                }else if(!multi){
+                    val l=doc.active()
+                    if(tool=="Brush"&&l!=null&&rasterStroke!=null){val q=layerPoint(l,doc,p);val st=rasterStroke!!;if(hypot(q.x-st.points.last().x,q.y-st.points.last().y)>.003){val n=st.copy(points=st.points+q);rasterStroke=n;update{it.editLayer(l.id){a->a.copy(raster=a.raster.dropLast(1)+n)}}}}
+                    else if(tool=="Mask"&&l!=null&&stroke!=null){val q=layerPoint(l,doc,p);val st=stroke!!;if(hypot(q.x-st.points.last().x,q.y-st.points.last().y)>.002){val n=st.copy(points=st.points+q);stroke=n;update{it.editLayer(l.id){a->a.copy(strokes=a.strokes.dropLast(1)+n)}}}}
+                    else if(drag!=null){val g=drag!!;val v=viewport(w,h);if(history.inTransaction||hypot((p.x-g.start.x)*v.x,(p.y-g.start.y)*v.y)>3*resources.displayMetrics.density)applyDrag(g,p)}
+                    else if(renderer.zoom>1f){renderer.pan=Point(renderer.pan.x+x-last.x,renderer.pan.y+y-last.y);redraw()}
+                    last=Point(x,y)
+                }
+            }
+            MotionEvent.ACTION_POINTER_UP->{distance=0f;multi=true;pinchLayer=false;commitGesture()}
+            MotionEvent.ACTION_UP->{val was=history.inTransaction;commitGesture();stroke=null;rasterStroke=null;drag=null;pinchLayer=false;if(tool=="View"&&!multi&&!was&&e.eventTime-lastTap<300){renderer.zoom=1f;renderer.pan=Point(0f,0f);redraw()};lastTap=e.eventTime;multi=false}
+            MotionEvent.ACTION_CANCEL->{cancel();stroke=null;rasterStroke=null;drag=null;pinchLayer=false;multi=false;distance=0f}
+        }
+    }
 }
