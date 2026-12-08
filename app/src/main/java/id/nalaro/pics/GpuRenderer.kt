@@ -24,6 +24,18 @@ class GpuRenderer(private val context:Context,private val store:ProjectStore,pri
     private val images=linkedMapOf<String,ImageTex>();private val masks=linkedMapOf<String,ImageTex>();private val luts=linkedMapOf<String,Pair<Int,Int>>()
     private data class Buffers(val f:IntArray,val t:IntArray,val w:Int,val h:Int)
     private var preview:Buffers?=null
+    private val frameTasks=java.util.concurrent.ConcurrentLinkedQueue<()->Unit>()
+    // queueEvent can run while GLSurfaceView is paused or before EGL is current.
+    fun enqueueFrameTask(task:()->Unit){frameTasks.add(task)}
+    private fun runFrameTasks(){while(true){val task=frameTasks.poll()?:break;task()}}
+    private fun clearErrors(){repeat(16){if(G.glGetError()==G.GL_NO_ERROR)return}}
+    private fun releaseRenderCaches(){
+        G.glBindFramebuffer(G.GL_FRAMEBUFFER,0)
+        preview?.let{drop(it)};preview=null
+        images.values.forEach{del(it.name)};images.clear()
+        masks.values.forEach{del(it.name)};masks.clear()
+        luts.values.forEach{del(it.first)};luts.clear()
+    }
     private val keys=listOf("exposure","brightness","contrast","highlights","shadows","whites","blacks","warmth","tint","saturation","hue","sharpness","clarity","dehaze","blur","fade","grain","vignette","threshold","halftone","vibrance","alphaBlack","alphaWhite","duotone","duoDark","duoLight")
     override fun onSurfaceCreated(gl:GL10?,config:EGLConfig?){
         images.clear();masks.clear();luts.clear();preview=null;failed=false;lastError=""
@@ -37,10 +49,10 @@ class GpuRenderer(private val context:Context,private val store:ProjectStore,pri
         }catch(t:Throwable){failed=true;report("GPU initialization failed: ${t.message}")}
     }
     override fun onSurfaceChanged(gl:GL10?,w:Int,h:Int){vw=w.coerceAtLeast(1);vh=h.coerceAtLeast(1)}
-    override fun onDrawFrame(gl:GL10?){if(failed)return;try{
+    override fun onDrawFrame(gl:GL10?){runFrameTasks();if(failed)return;try{
         val d=document;val scale=minOf(1f, minOf(1536,limit).toFloat()/maxOf(d.width,d.height),maxOf(vw,vh).toFloat()/maxOf(d.width,d.height)*maxOf(1f,zoom))
         val longSide=minOf(maxOf(d.width,d.height),minOf(1536,limit),((maxOf(d.width,d.height)*scale/256).let{ceil(it).toInt()}*256).coerceAtLeast(256));val ratio=longSide.toFloat()/maxOf(d.width,d.height);val w=(d.width*ratio).roundToInt().coerceAtLeast(1);val h=(d.height*ratio).roundToInt().coerceAtLeast(1)
-        val b=preview?.takeIf{it.w==w&&it.h==h}?:makeBuffers(w,h).also{n->preview?.let{drop(it)};preview=n}
+        val b=preview?.takeIf{it.w==w&&it.h==h}?:run{preview?.let{drop(it)};preview=null;makeBuffers(w,h).also{preview=it}}
         val shown=if(compare)d.copy(layers=d.layers.take(1).map{it.copy(adjustments=emptyMap(),surface=Surface(),strokes=emptyList(),lut="",filter="none",maskAsset="",raster=emptyList())}) else d
         val tex=render(shown,b,maxOf(w,h),false);G.glBindFramebuffer(G.GL_FRAMEBUFFER,0);G.glViewport(0,0,vw,vh);G.glClearColor(.055f,.06f,.07f,1f);G.glClear(G.GL_COLOR_BUFFER_BIT)
         val s=min(vw.toFloat()/d.width,vh.toFloat()/d.height);fit=Point(d.width*s,d.height*s);val dw=(fit.x*zoom).roundToInt();val dh=(fit.y*zoom).roundToInt()
@@ -57,10 +69,31 @@ class GpuRenderer(private val context:Context,private val store:ProjectStore,pri
     private fun i(n:String,x:Int)=G.glUniform1i(loc(composite,n),x)
     private fun v(n:String,x:Float,y:Float)=G.glUniform2f(loc(composite,n),x,y)
     private fun draw(){G.glBindVertexArray(vao);G.glDrawArrays(G.GL_TRIANGLE_STRIP,0,4);G.glBindVertexArray(0)}
-    private fun texture():Int{val a=IntArray(1);G.glGenTextures(1,a,0);G.glBindTexture(G.GL_TEXTURE_2D,a[0]);G.glTexParameteri(G.GL_TEXTURE_2D,G.GL_TEXTURE_MIN_FILTER,G.GL_LINEAR);G.glTexParameteri(G.GL_TEXTURE_2D,G.GL_TEXTURE_MAG_FILTER,G.GL_LINEAR);G.glTexParameteri(G.GL_TEXTURE_2D,G.GL_TEXTURE_WRAP_S,G.GL_CLAMP_TO_EDGE);G.glTexParameteri(G.GL_TEXTURE_2D,G.GL_TEXTURE_WRAP_T,G.GL_CLAMP_TO_EDGE);return a[0]}
+    private fun texture():Int{G.glActiveTexture(G.GL_TEXTURE0);val a=IntArray(1);G.glGenTextures(1,a,0);G.glBindTexture(G.GL_TEXTURE_2D,a[0]);G.glTexParameteri(G.GL_TEXTURE_2D,G.GL_TEXTURE_MIN_FILTER,G.GL_LINEAR);G.glTexParameteri(G.GL_TEXTURE_2D,G.GL_TEXTURE_MAG_FILTER,G.GL_LINEAR);G.glTexParameteri(G.GL_TEXTURE_2D,G.GL_TEXTURE_WRAP_S,G.GL_CLAMP_TO_EDGE);G.glTexParameteri(G.GL_TEXTURE_2D,G.GL_TEXTURE_WRAP_T,G.GL_CLAMP_TO_EDGE);return a[0]}
     private fun checkGl(op:String){val e=G.glGetError();check(e==G.GL_NO_ERROR){"$op: OpenGL error 0x${e.toString(16)}"}}
     private fun upload(b:Bitmap):ImageTex{val t=texture();GLUtils.texImage2D(G.GL_TEXTURE_2D,0,b,0);checkGl("Upload image");return ImageTex(t,b.width,b.height)}
-    private fun makeBuffers(w:Int,h:Int):Buffers{require(w in 1..limit&&h in 1..limit){"Image exceeds GPU texture limit $limit"};val f=IntArray(2);G.glGenFramebuffers(2,f,0);val t=IntArray(2);try{for(k in 0..1){t[k]=texture();G.glTexImage2D(G.GL_TEXTURE_2D,0,G.GL_RGBA8,w,h,0,G.GL_RGBA,G.GL_UNSIGNED_BYTE,null);G.glBindFramebuffer(G.GL_FRAMEBUFFER,f[k]);G.glFramebufferTexture2D(G.GL_FRAMEBUFFER,G.GL_COLOR_ATTACHMENT0,G.GL_TEXTURE_2D,t[k],0);check(G.glCheckFramebufferStatus(G.GL_FRAMEBUFFER)==G.GL_FRAMEBUFFER_COMPLETE){"Framebuffer allocation failed"}};return Buffers(f,t,w,h)}catch(e:Throwable){G.glDeleteFramebuffers(2,f,0);G.glDeleteTextures(2,t,0);throw e}}
+    private fun makeBuffers(w:Int,h:Int):Buffers{
+        require(w in 1..limit&&h in 1..limit){"Image exceeds GPU texture limit $limit"}
+        clearErrors()
+        val f=IntArray(2);val t=IntArray(2)
+        try{
+            G.glGenFramebuffers(2,f,0);checkGl("Create framebuffer")
+            for(k in 0..1){
+                check(f[k]!=0){"GPU framebuffer unavailable"}
+                t[k]=texture();check(t[k]!=0){"GPU texture unavailable"}
+                G.glTexImage2D(G.GL_TEXTURE_2D,0,G.GL_RGBA8,w,h,0,G.GL_RGBA,G.GL_UNSIGNED_BYTE,null)
+                checkGl("Allocate ${w}x${h} texture")
+                G.glBindFramebuffer(G.GL_FRAMEBUFFER,f[k])
+                G.glFramebufferTexture2D(G.GL_FRAMEBUFFER,G.GL_COLOR_ATTACHMENT0,G.GL_TEXTURE_2D,t[k],0)
+                val status=G.glCheckFramebufferStatus(G.GL_FRAMEBUFFER)
+                check(status==G.GL_FRAMEBUFFER_COMPLETE){"Framebuffer incomplete (0x${status.toString(16)}, ${w}x${h})"}
+                checkGl("Attach framebuffer")
+            }
+            return Buffers(f,t,w,h)
+        }catch(e:Throwable){
+            G.glBindFramebuffer(G.GL_FRAMEBUFFER,0);G.glDeleteFramebuffers(2,f,0);G.glDeleteTextures(2,t,0);throw e
+        }
+    }
     private fun drop(b:Buffers){G.glDeleteFramebuffers(2,b.f,0);G.glDeleteTextures(2,b.t,0)}
     private fun del(t:Int){G.glDeleteTextures(1,intArrayOf(t),0)}
     private fun image(d:Document,l:Layer,maxSide:Int):ImageTex {val key="${d.id}|${l.id}|${l.asset}|${l.text}|${l.textColor}|${l.font}|${l.textTemplate}|${l.raster.hashCode()}|$maxSide";return images.getOrPut(key){val b=store.decode(d.id,l,maxSide);try{upload(b)}finally{b.recycle()}}}
@@ -77,8 +110,8 @@ class GpuRenderer(private val context:Context,private val store:ProjectStore,pri
     private fun trim(d:Document){val ids=d.layers.map{it.id}.toSet();for(cache in listOf(images,masks)){val stale=cache.keys.filter{it.split('|').getOrNull(1)!in ids||!it.startsWith("${d.id}|")};stale.forEach{cache.remove(it)?.let{x->del(x.name)}};val maxBytes=48L*1024*1024;while(cache.size>1&&cache.values.sumOf{it.w.toLong()*it.h*4}>maxBytes){val key=cache.keys.first();cache.remove(key)?.let{del(it.name)}}};while(luts.size>8){luts.remove(luts.keys.first())?.let{del(it.first)}}}
     fun thumbnail(d:Document,maxSide:Int=256):Bitmap {check(!failed&&composite!=0);val scale=min(1f,maxSide.toFloat()/max(d.width,d.height));val b=makeBuffers((d.width*scale).roundToInt().coerceAtLeast(1),(d.height*scale).roundToInt().coerceAtLeast(1));try{val tex=render(d,b,maxSide,false);G.glBindFramebuffer(G.GL_FRAMEBUFFER,b.f[b.t.indexOf(tex)]);val buf=ByteBuffer.allocateDirect(b.w*b.h*4);G.glReadPixels(0,0,b.w,b.h,G.GL_RGBA,G.GL_UNSIGNED_BYTE,buf);checkGl("Thumbnail");val pixels=IntArray(b.w*b.h);for(y in 0 until b.h)for(x in 0 until b.w){val j=(y*b.w+x)*4;val a=buf.get(j+3).toInt() and 255;val un:(Int)->Int={k->if(a==0)0 else ((buf.get(j+k).toInt() and 255)*255/a).coerceAtMost(255)};pixels[(b.h-1-y)*b.w+x]=Color.argb(a,un(0),un(1),un(2))};return Bitmap.createBitmap(pixels,b.w,b.h,Bitmap.Config.ARGB_8888)}finally{drop(b);G.glBindFramebuffer(G.GL_FRAMEBUFFER,0)}}
     // Called only on GL thread. Explicit limits avoid silently resampling an original image.
-    fun export(d:Document):Bitmap{check(!failed&&composite!=0){"GPU not ready"};require(d.width.toLong()*d.height<=16_000_000L){"Export currently supports up to 16 MP; resize canvas first"};require(d.layers.filter{it.visible}.sumOf{it.sourceWidth.toLong()*it.sourceHeight}<=24_000_000L){"Full-resolution layers exceed current memory limit"};val b=makeBuffers(d.width,d.height)
-        try{val tex=render(d,b,maxOf(d.width,d.height),true);G.glBindFramebuffer(G.GL_FRAMEBUFFER,b.f[b.t.indexOf(tex)]);val out=Bitmap.createBitmap(d.width,d.height,Bitmap.Config.ARGB_8888);val strip=128;val buf=ByteBuffer.allocateDirect(d.width*strip*4).order(ByteOrder.nativeOrder());val pixels=IntArray(d.width*strip);for(y in 0 until d.height step strip){val h=min(strip,d.height-y);buf.clear();G.glReadPixels(0,y,d.width,h,G.GL_RGBA,G.GL_UNSIGNED_BYTE,buf);checkGl("Read export");for(row in 0 until h)for(x in 0 until d.width){val j=(row*d.width+x)*4;val a=buf.get(j+3).toInt()and 255;val un:(Int)->Int={k->if(a==0)0 else ((buf.get(j+k).toInt()and 255)*255/a).coerceAtMost(255)};pixels[(h-1-row)*d.width+x]=android.graphics.Color.argb(a,un(0),un(1),un(2))};out.setPixels(pixels,0,d.width,0,d.height-y-h,d.width,h)};return out
-        }finally{drop(b);images.values.forEach{del(it.name)};images.clear();masks.values.forEach{del(it.name)};masks.clear();G.glBindFramebuffer(G.GL_FRAMEBUFFER,0)}
+    fun export(d:Document):Bitmap{check(!failed&&composite!=0){"GPU not ready"};check(android.opengl.EGL14.eglGetCurrentContext()!=android.opengl.EGL14.EGL_NO_CONTEXT){"GPU context is not active"};require(d.width.toLong()*d.height<=16_000_000L){"Export currently supports up to 16 MP; resize canvas first"};require(d.layers.filter{it.visible}.sumOf{it.sourceWidth.toLong()*it.sourceHeight}<=24_000_000L){"Full-resolution layers exceed current memory limit"};releaseRenderCaches();clearErrors();val b=makeBuffers(d.width,d.height)
+        try{val tex=render(d,b,maxOf(d.width,d.height),true);G.glBindFramebuffer(G.GL_FRAMEBUFFER,b.f[b.t.indexOf(tex)]);val out=Bitmap.createBitmap(d.width,d.height,Bitmap.Config.ARGB_8888);try{val strip=128;val buf=ByteBuffer.allocateDirect(d.width*strip*4).order(ByteOrder.nativeOrder());val pixels=IntArray(d.width*strip);for(y in 0 until d.height step strip){val h=min(strip,d.height-y);buf.clear();G.glReadPixels(0,y,d.width,h,G.GL_RGBA,G.GL_UNSIGNED_BYTE,buf);checkGl("Read export");for(row in 0 until h)for(x in 0 until d.width){val j=(row*d.width+x)*4;val a=buf.get(j+3).toInt()and 255;val un:(Int)->Int={k->if(a==0)0 else ((buf.get(j+k).toInt()and 255)*255/a).coerceAtMost(255)};pixels[(h-1-row)*d.width+x]=android.graphics.Color.argb(a,un(0),un(1),un(2))};out.setPixels(pixels,0,d.width,0,d.height-y-h,d.width,h)};return out}catch(t:Throwable){out.recycle();throw t}
+        }finally{G.glBindFramebuffer(G.GL_FRAMEBUFFER,0);drop(b);releaseRenderCaches();clearErrors()}
     }
 }
